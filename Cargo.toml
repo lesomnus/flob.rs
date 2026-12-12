@@ -19,6 +19,19 @@ mem = []
 # The file system backend, `FsStores` (Go's `OsStores`), on the same directory
 # layout. Unix only; on other targets, wasm32 included, the feature adds nothing.
 fs = ["dep:blocking", "dep:rustix"]
+# The S3 backend, `S3Stores` (Go's `S3Stores`), on the same bucket layout.
+# Native targets only; on wasm32 the feature adds nothing. Its requests run on
+# a tokio runtime (see the README).
+s3 = [
+    "dep:blocking",
+    "dep:bytes",
+    "dep:futures-channel",
+    "dep:httpdate",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio",
+]
 # The contract kit, `flob::testkit`, for a backend's own tests.
 testkit = []
 
@@ -32,9 +45,10 @@ sha2 = "0.11"
 # `SystemTime` that also works on wasm32, where `std`'s panics.
 web-time = "1.1"
 
-# `fs`: the pool that runs blocking file I/O off the caller's executor, whatever
-# the executor is (smol's; it does not need smol).
-[target.'cfg(unix)'.dependencies.blocking]
+# `fs` and `s3`: the pool that runs blocking file I/O (the file system, the S3
+# spool) off the caller's executor, whatever the executor is (smol's; it does
+# not need smol).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.blocking]
 version = "1.6"
 optional = true
 
@@ -46,9 +60,59 @@ optional = true
 default-features = false
 features = ["std", "fs"]
 
+# `s3`: the HTTP client. No default features: no HTTP/2, no cookies, no
+# proxy discovery beyond the environment, and above all no automatic content
+# decoding (`gzip`, `brotli`, `deflate`, `zstd`), which would change the bytes a
+# blob reads as. `stream` sends a body while it is read and reads one as it
+# arrives. TLS is rustls, with the provider given below.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.reqwest]
+version = "0.13"
+optional = true
+default-features = false
+features = ["rustls-no-provider", "stream"]
+
+# `s3`: TLS for HTTPS endpoints, on ring (no C build system needed beyond a C
+# compiler, unlike aws-lc-rs), and the platform's certificate verifier, as
+# reqwest's default TLS has it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.rustls]
+version = "0.23"
+optional = true
+default-features = false
+features = ["ring", "std", "tls12"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.rustls-platform-verifier]
+version = "0.7"
+optional = true
+
+# `s3`: the runtime reqwest's connections run on: a caller not on one names one
+# (`S3Config::runtime`), and requests are spawned onto it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokio]
+version = "1"
+optional = true
+default-features = false
+features = ["rt"]
+
+# `s3`: a request body fed from the caller's reader as reqwest sends it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.futures-channel]
+version = "0.3.31"
+optional = true
+
+# `s3`: the chunks a response body arrives in.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.bytes]
+version = "1"
+optional = true
+
+# `s3`: `Last-Modified`, as Go's `http.ParseTime` reads it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.httpdate]
+version = "1"
+optional = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 futures-executor = "0.3.31"
 serde_json = "1"
+# The S3 tests: a runtime for the client, and a client for presigned URLs.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
@@ -79,6 +143,26 @@ required-features = ["fs"]
 [[test]]
 name = "fs_large"
 required-features = ["fs"]
+
+[[test]]
+name = "s3_contract"
+required-features = ["s3", "testkit"]
+
+[[test]]
+name = "s3"
+required-features = ["s3", "mem"]
+
+[[test]]
+name = "s3_sigv4"
+required-features = ["s3"]
+
+[[test]]
+name = "s3_go"
+required-features = ["s3"]
+
+[[test]]
+name = "s3_service"
+required-features = ["s3", "testkit"]
 
 # The large-blob test hashes 768 MiB; unoptimized SHA-2 would take minutes.
 [profile.dev.package.sha2]

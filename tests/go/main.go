@@ -132,6 +132,10 @@ func main() {
 		runFs(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "s3" {
+		runS3(os.Args[2:])
+		return
+	}
 	out := output{Go: runtime.Version()}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, dep := range info.Deps {
