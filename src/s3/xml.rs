@@ -92,8 +92,8 @@ impl<'a> Parser<'a> {
         let rest = self.rest();
         let end = if rest.starts_with("<?") {
             rest.find("?>").map(|e| e + 2)
-        } else if rest.starts_with("<!--") {
-            rest[4..].find("-->").map(|e| e + 7)
+        } else if let Some(comment) = rest.strip_prefix("<!--") {
+            comment.find("-->").map(|e| e + 7)
         } else if rest.starts_with("<!") && !rest.starts_with("<![CDATA[") {
             rest.find('>').map(|e| e + 1)
         } else {
