@@ -3,7 +3,7 @@ module github.com/lesomnus/flob.rs/tests/go
 go 1.26.1
 
 require (
-	github.com/lesomnus/flob v0.0.0-20261212083555-3b99bae74737
+	github.com/lesomnus/flob v0.0.0-20261212203925-69abd1e40043
 	github.com/opencontainers/go-digest v1.0.0
 )
 

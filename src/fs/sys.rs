@@ -20,9 +20,57 @@ pub(super) fn ctx(what: &'static str) -> impl FnOnce(io::Error) -> Error {
     move |e| Error::Io(io::Error::new(e.kind(), format!("{what}: {e}")))
 }
 
-/// Go's `os.MkdirAll(p, 0o755)`.
-pub(super) fn mkdir_all(p: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o755).create(p)
+/// Go's `os.MkdirAll(p, 0o755)`. With `sync`, the parent of each directory
+/// it makes is synced, so that a name published below it is not lost with
+/// it (Go's `mkdirAll`); a directory another writer made meanwhile counts as
+/// made, since that writer may not have synced it yet.
+pub(super) fn mkdir_all(p: &Path, sync: bool) -> io::Result<()> {
+    if !sync {
+        return DirBuilder::new().recursive(true).mode(0o755).create(p);
+    }
+    match fs::metadata(p) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory")),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return DirBuilder::new().mode(0o755).create(p);
+    };
+    mkdir_all(parent, true)?;
+    match DirBuilder::new().mode(0o755).create(p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && fs::metadata(p)?.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    sync_dir(true, parent)
+}
+
+/// For tests (feature `testkit`): called with the path of each file or
+/// directory about to be synced. See `FsStores::set_test_sync_hook`.
+#[cfg(feature = "testkit")]
+pub(super) type SyncHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(feature = "testkit")]
+pub(super) static SYNC_HOOK: std::sync::Mutex<Option<SyncHook>> = std::sync::Mutex::new(None);
+
+fn synced(_p: &Path) {
+    #[cfg(feature = "testkit")]
+    {
+        let hook = SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(_p);
+        }
+    }
+}
+
+/// Syncs the open file `f`, which is at `p`, when `sync` is set.
+pub(super) fn sync_file(sync: bool, f: &File, p: &Path) -> io::Result<()> {
+    if !sync {
+        return Ok(());
+    }
+    synced(p);
+    f.sync_all()
 }
 
 /// Whether `p` names something, following symlinks, as Go's `checkDup` asks
@@ -97,16 +145,21 @@ pub(super) fn create_temp_dir(dir: &Path, prefix: &str) -> io::Result<PathBuf> {
 }
 
 /// Writes `data` to a new file `p` (mode 0666 before the umask, as Go's
-/// `os.Create`) and syncs it.
-pub(super) fn write_new(p: &Path, data: &[u8]) -> io::Result<()> {
+/// `os.Create`) and, with `sync`, syncs it.
+pub(super) fn write_new(sync: bool, p: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut f = OpenOptions::new().write(true).create_new(true).open(p)?;
     f.write_all(data)?;
-    f.sync_all()
+    sync_file(sync, &f, p)
 }
 
-/// Syncs the directory `p`, so the names in it are durable.
-pub(super) fn sync_dir(p: &Path) -> io::Result<()> {
+/// Syncs the directory `p`, so the names in it are durable, when `sync` is
+/// set.
+pub(super) fn sync_dir(sync: bool, p: &Path) -> io::Result<()> {
+    if !sync {
+        return Ok(());
+    }
+    synced(p);
     File::open(p)?.sync_all()
 }
 
@@ -197,7 +250,8 @@ pub(super) struct Lock {
 impl Lock {
     pub(super) fn acquire(p: &Path) -> io::Result<Lock> {
         if let Some(dir) = p.parent() {
-            mkdir_all(dir)?;
+            // Lock files hold nothing a crash could lose.
+            mkdir_all(dir, false)?;
         }
         let open = |flags: OFlags| {
             rustix::fs::open(

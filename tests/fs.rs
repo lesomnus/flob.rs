@@ -337,7 +337,8 @@ fn walk_does_not_read_labels() {
 }
 
 /// Go's `TestOsReclaimTakesOnlyOrphans`, with the leftovers of killed
-/// writers in `stage/`, which the port sweeps too.
+/// writers in `stage/`, which both sweep (Go's
+/// `TestOsReclaimTakesWhatAKilledAddLeft`).
 #[test]
 fn reclaim_takes_only_old_orphans() {
     let tmp = TempRoot::new("reclaim");
@@ -361,8 +362,8 @@ fn reclaim_takes_only_old_orphans() {
     assert!(share_path(tmp.path(), &young.digest).exists());
 
     // A writer killed after linking the pool leaves its staged directory,
-    // whose link keeps the count at two: Go's reclaim never takes such a
-    // blob. Old leftovers go first, then the blob; young ones stay.
+    // whose link keeps the count at two. Old leftovers go first, then the
+    // blob; young ones stay.
     let stage = tmp.path().join("stage");
     let staged = stage.join("12345");
     fs::create_dir(&staged).unwrap();
@@ -374,12 +375,250 @@ fn reclaim_takes_only_old_orphans() {
         &share_path(tmp.path(), &young.digest),
         Duration::from_secs(7200),
     );
+    age(&staged.join("labels"), Duration::from_secs(7200));
     age(&staged, Duration::from_secs(7200));
     age(&stage.join("flob-1"), Duration::from_secs(7200));
     assert_eq!(nlink(&share_path(tmp.path(), &young.digest)), 2);
     assert_eq!(block_on(stores.reclaim(hour)).unwrap(), 1);
     assert!(!share_path(tmp.path(), &young.digest).exists());
     assert_eq!(stage_entries(tmp.path()), ["fresh"]);
+}
+
+/// A staged directory is judged by the newest time of itself and what is
+/// directly in it, as Go judges it: Go's adopt stamps its staged directory
+/// with the adoption time, which may be long past, just before it moves it;
+/// and an add copying a blob into its staged directory does not touch the
+/// directory's time. On a root Go shares, neither may be taken while it is
+/// being written.
+#[test]
+fn reclaim_judges_a_staged_directory_by_what_is_in_it() {
+    let tmp = TempRoot::new("reclaim-staged");
+    let stores = FsStores::new(tmp.path());
+    let hour = Duration::from_secs(3600);
+    let stage = tmp.path().join("stage");
+    fs::create_dir_all(&stage).unwrap();
+
+    // Go's adopt, between its stamp and its rename: the directory and the
+    // adopted file are old, the labels it has just written are not.
+    let adopt = stage.join("adopt-1");
+    fs::create_dir(&adopt).unwrap();
+    fs::write(adopt.join("blob"), b"adopted").unwrap();
+    fs::write(adopt.join("labels"), b"").unwrap();
+    age(&adopt.join("blob"), Duration::from_secs(30 * 86400));
+    age(&adopt, Duration::from_secs(30 * 86400));
+    // Go's add, copying the blob into its staged directory.
+    let copying = stage.join("12345");
+    fs::create_dir(&copying).unwrap();
+    fs::write(copying.join("labels"), b"").unwrap();
+    age(&copying.join("labels"), Duration::from_secs(7200));
+    fs::write(copying.join("blob"), b"being copied").unwrap();
+    age(&copying, Duration::from_secs(7200));
+
+    assert_eq!(block_on(stores.reclaim(hour)).unwrap(), 0);
+    let mut left = stage_entries(tmp.path());
+    left.sort();
+    assert_eq!(
+        left,
+        ["12345", "adopt-1"],
+        "a live writer's staged directory was taken"
+    );
+
+    // Once nothing in them has been touched for the grace, both go.
+    for p in [adopt.join("labels"), copying.join("blob")] {
+        age(&p, Duration::from_secs(7200));
+    }
+    assert_eq!(block_on(stores.reclaim(hour)).unwrap(), 0);
+    assert!(stage_entries(tmp.path()).is_empty());
+}
+
+/// What is synced, and when (Go's `TestOsSyncsWhatItPublishes`): an add's
+/// staged bytes and labels before anything names them, the staged directory
+/// before it is moved, the directory that gains the entry after, and the
+/// parent of each directory made on the way; a link's, a pool link's and a
+/// label's labels and directories; and nothing without sync.
+#[cfg(feature = "testkit")]
+#[test]
+fn syncs_what_it_publishes() {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(PathBuf, bool, bool)>>>;
+    // One hook for the process: this is the only test that sets it, and it
+    // keeps only what is under its own roots.
+    let tmp = TempRoot::new("syncs");
+    let root = tmp.path().to_owned();
+    let d = Digest::from_bytes(DATA);
+    let seen: Seen = Arc::default();
+    {
+        let (seen, root, d) = (seen.clone(), root.clone(), d.clone());
+        FsStores::set_test_sync_hook(Some(Arc::new(move |p: &Path| {
+            // Under root/<case>/: what was named at the time, in that case's
+            // pool.
+            let Some(case) = p.strip_prefix(&root).ok().and_then(|r| r.iter().next()) else {
+                return;
+            };
+            let base = root.join(case);
+            let shared = share_path(&base, &d).exists();
+            // add and nosync publish in a; link and pool in b, beside a's.
+            let ns = if case == "link" || case == "pool" {
+                "b"
+            } else {
+                "a"
+            };
+            let entry = entry_path(&base, ns, &d).join("blob").exists();
+            let rel = p.strip_prefix(&root).unwrap().to_owned();
+            seen.lock().unwrap().push((rel, shared, entry));
+        })));
+    }
+    let take = |seen: &Seen, case: &str| -> Vec<(String, bool, bool)> {
+        let all = std::mem::take(&mut *seen.lock().unwrap());
+        all.into_iter()
+            .filter_map(|(p, s, e)| {
+                let p = p.strip_prefix(case).ok()?.to_string_lossy().into_owned();
+                Some((p, s, e))
+            })
+            .collect()
+    };
+    let find = |v: &[(String, bool, bool)], f: &dyn Fn(&str) -> bool| {
+        v.iter().find(|(p, _, _)| f(p)).cloned()
+    };
+    let in_stage = |name: &'static str| {
+        move |p: &str| p.starts_with("stage/") && p.ends_with(&format!("/{name}"))
+    };
+
+    // add
+    let s = FsStores::new(root.join("add")).fs_store("a");
+    add_labeled(&s, Labels::from([("K", ["v"])]), DATA).unwrap();
+    let v = take(&seen, "add");
+    eprintln!("add synced {v:?}");
+    let blob = find(&v, &|p| p.starts_with("stage/flob-")).expect("the temp blob was not synced");
+    assert!(
+        !blob.1 && !blob.2,
+        "the blob was synced after it was named: {blob:?}"
+    );
+    let labels = find(&v, &in_stage("labels")).expect("the labels were not synced");
+    assert!(
+        !labels.2,
+        "the labels were synced after the entry was published"
+    );
+    let staged = find(&v, &|p| {
+        p.starts_with("stage/") && p.matches('/').count() == 1 && !p.starts_with("stage/flob-")
+    })
+    .expect("the staged directory was not synced");
+    assert!(
+        !staged.2,
+        "the staged directory was synced after it was moved"
+    );
+    let entry = entry_path(Path::new(""), "a", &d);
+    let parent = entry.parent().unwrap().to_string_lossy().into_owned();
+    let after =
+        find(&v, &|p| p == parent).expect("the directory that gained the entry was not synced");
+    assert!(
+        after.2,
+        "the directory that gained the entry was synced before it gained it"
+    );
+    // Each directory the add made below the root, in the one that gained it.
+    let mut dir = entry.parent().unwrap().parent().unwrap();
+    loop {
+        let want = dir.to_string_lossy().into_owned();
+        assert!(
+            v.iter().any(|(p, _, _)| *p == want),
+            "{want:?} gained a directory and was not synced"
+        );
+        match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => dir = p,
+            _ => break,
+        }
+    }
+    assert!(
+        v.iter().any(|(p, _, _)| p.is_empty()),
+        "the root gained repos/ and was not synced"
+    );
+
+    // label
+    s.label_blocking(&d);
+    let v = take(&seen, "add");
+    eprintln!("label synced {v:?}");
+    assert!(
+        find(&v, &|p| p.starts_with("stage/")).is_some(),
+        "the labels were not synced before they were moved"
+    );
+    let entry_dir = entry.to_string_lossy().into_owned();
+    assert!(
+        find(&v, &|p| p == entry_dir).is_some(),
+        "the entry that gained the labels was not synced"
+    );
+
+    // link and pool link
+    let stores = FsStores::new(root.join("link"));
+    add(&stores.fs_store("a"), DATA).unwrap();
+    take(&seen, "link");
+    let b = stores.fs_store("b");
+    block_on(b.link(&d, &stores.fs_store("a"))).unwrap();
+    let v = take(&seen, "link");
+    eprintln!("link synced {v:?}");
+    let parent_b = entry_path(Path::new(""), "b", &d)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        find(&v, &in_stage("labels")).is_some(),
+        "a link's labels were not synced"
+    );
+    let staged = find(&v, &|p| {
+        p.starts_with("stage/link-") && p.matches('/').count() == 1
+    })
+    .expect("a link's staged directory was not synced");
+    assert!(!staged.2);
+    let after =
+        find(&v, &|p| p == parent_b).expect("the directory that gained the link was not synced");
+    assert!(after.2);
+    assert!(
+        v.iter().any(|(p, _, _)| p == "repos"),
+        "repos/ gained b and was not synced"
+    );
+
+    let stores = FsStores::new(root.join("pool"));
+    add(&stores.fs_store("a"), DATA).unwrap();
+    take(&seen, "pool");
+    block_on(flob::PoolLinker::link_pool(
+        &stores.fs_store("b"),
+        &d,
+        None,
+        Labels::default(),
+    ))
+    .unwrap();
+    let v = take(&seen, "pool");
+    eprintln!("pool link synced {v:?}");
+    assert!(
+        find(&v, &in_stage("labels")).is_some(),
+        "a pool link's labels were not synced"
+    );
+    assert!(
+        find(&v, &|p| p == parent_b).is_some_and(|x| x.2),
+        "the directory that gained the pool link was not synced after"
+    );
+
+    // without sync
+    let s = FsStores::new(root.join("nosync"))
+        .without_sync()
+        .fs_store("a");
+    add(&s, DATA).unwrap();
+    s.label_blocking(&d);
+    let v = take(&seen, "nosync");
+    FsStores::set_test_sync_hook(None);
+    assert!(v.is_empty(), "synced without sync: {v:?}");
+}
+
+trait LabelBlocking {
+    fn label_blocking(&self, d: &Digest);
+}
+
+impl LabelBlocking for FsStore {
+    fn label_blocking(&self, d: &Digest) {
+        block_on(self.label(d, Labels::from([("K", ["w"])]))).unwrap();
+    }
 }
 
 /// Files and directories have Go's modes (before the umask): blobs and an

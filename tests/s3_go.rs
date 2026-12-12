@@ -449,9 +449,8 @@ fn go_and_port_share_a_bucket() {
     }
     assert_same("objects after", &raw(go, &p_go), &raw(go, &p_rust));
 
-    // An empty blob: the port adds it, and Go reads it. (Go's own add of one
-    // fails on a real service: its PUT of no bytes goes out chunked, and the
-    // service wants a Content-Length.)
+    // An empty blob, both ways: the port adds it and Go reads it; Go adds it
+    // (with Content-Length: 0 since flob#65) and the port reads it.
     let empty = Digest::from_bytes(b"");
     let m = block_on(
         stores(&p_rust)
@@ -463,7 +462,10 @@ fn go_and_port_share_a_bucket() {
     let r = go_json(go, &["s3", "read", &p_rust, &ns(0), empty.as_str()], "");
     assert_eq!(r, json!({"hex": "", "error": ""}));
     let r = go_apply(go, &p_go, &[add(0, b"", None, None, json!({}))]);
-    eprintln!("Go's add of an empty blob: {}", r[0]["error"]);
+    assert_eq!(r[0]["error"], "", "Go's add of an empty blob: {r}");
+    let (mut r, _) = block_on(stores(&p_go).s3_store(NS[0]).open(&empty)).unwrap();
+    let got = block_on(read_all(&mut r)).unwrap();
+    assert!(got.is_empty(), "the port read {got:?}");
 }
 
 fn go_reclaim(go: &std::path::Path, prefix: &str, grace: Duration) -> Value {

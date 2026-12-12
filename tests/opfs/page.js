@@ -406,6 +406,44 @@ test("label cut short", async () => {
 	eq((await g.ok("stat", { store: "a", digest: m.digest })).labels, { Version: ["3"] }, "Go's labels");
 });
 
+// A directory where a record file should be reads as absent (opfs.md), in Go
+// since flob#66 as in the port: at a marker, and at a blob record a marker
+// names. Each answers alike, erases without failing, sweeps the marker whose
+// blob has no record, and leaves both directories where they are.
+test("directory at a record", async () => {
+	const answers = {};
+	for (const kind of ["go", "rust"]) {
+		const dir = tempDir();
+		const w = worker(kind);
+		await w.ok("open", { dir });
+		const m = await w.ok("add", { store: "b", data: enc.encode("content") });
+		const n = await w.ok("add", { store: "c", data: enc.encode("other") });
+		await w.ok("add", { store: "a", data: enc.encode("a's own") });
+		await w.ok("close");
+		const marker = `${dir}/refs/a/sha256/${m.digest.slice(7)}`;
+		await rawWrite(`${marker}/x`, enc.encode("x"));
+		const record = `${dir}/blob/sha256/${n.digest.slice(7)}`;
+		await rawRemove(record);
+		await rawWrite(`${record}/x`, enc.encode("x"));
+		await w.ok("open", { dir });
+		const got = [];
+		for (const [store, digest] of [["a", m.digest], ["c", n.digest]]) {
+			got.push(await w.cmd("stat", { store, digest }));
+			got.push(await w.cmd("read", { store, digest }));
+			got.push(await w.cmd("label", { store, digest, labels: { K: ["v"] } }));
+			got.push(await w.cmd("erase", { store, digest }));
+		}
+		got.push(await w.cmd("stat", { store: "b", digest: m.digest }));
+		got.push(await w.cmd("reclaim", {}));
+		await w.ok("close");
+		answers[kind] = stripAdded(stripMessage(got));
+		for (const p of [marker, record]) await rawDir(p);
+		out(`    ${kind}: ${JSON.stringify(answers[kind])}`);
+	}
+	eq(answers.rust, answers.go, "the answers");
+	for (const a of answers.go.slice(0, 8).filter((_, i) => i % 4 !== 3)) assert(a.error, "not absent:", a);
+});
+
 // A marker grows by one line per label, and the last line is the record.
 test("label appends", async () => {
 	const dir = tempDir();
@@ -855,11 +893,9 @@ test("records read alike", async () => {
 			differ.push(`case ${i} ${i < cases.length ? JSON.stringify(dec.decode(cases[i])) : "(blob)"}:\n      go   ${JSON.stringify(answers.go[i])}\n      rust ${JSON.stringify(answers.rust[i])}`);
 		}
 	}
-	// Known: Go decodes every line of a file into one value, so members of a
-	// later line that is not a record leak into the earlier line it takes;
-	// and on wasm32 the port's clock (web-time's SystemTime) has no time
+	// Known: on wasm32 the port's clock (web-time's SystemTime) has no time
 	// before 1970, so such an added time is unknown there.
-	const known = (s) => (s.includes("bad") && s.includes("leak")) || s.includes("1969-12-31");
+	const known = (s) => s.includes("1969-12-31");
 	const unexpected = differ.filter((s) => !known(s));
 	for (const s of differ) out(`    ${known(s) ? "known difference" : "DIFFERS"}: ${s}`);
 	assert(unexpected.length === 0, `${unexpected.length} cases differ`);

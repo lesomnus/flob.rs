@@ -39,9 +39,8 @@ pub(crate) trait Record: Sized {
 /// record, and where the complete lines end (Go's `opfsLast`). Bytes after the
 /// last `\n` are a line whose writing was cut short.
 ///
-/// Each line is decoded on its own. Go decodes every line into the same
-/// value, so members of a later line that failed to be a record can leak into
-/// the earlier line it then takes; no writer leaves such a line.
+/// Each line is decoded on its own, as Go's does: members of a later line
+/// that failed to be a record never reach the line taken.
 pub(crate) fn last<T: Record>(content: &[u8]) -> (usize, Option<T>) {
     let end = content
         .iter()

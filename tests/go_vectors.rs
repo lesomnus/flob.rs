@@ -13,7 +13,7 @@ use flob::{Algorithm, Digest, DigestError, NamespaceError};
 use serde_json::Value;
 
 /// The Go flob commit these vectors are of; `tests/go/go.mod` pins it.
-const GO_FLOB_COMMIT: &str = "3b99bae74737";
+const GO_FLOB_COMMIT: &str = "69abd1e40043";
 
 fn vectors() -> Option<Value> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/go");
