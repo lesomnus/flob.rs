@@ -1,5 +1,6 @@
 // Command vectors prints, as JSON, what Go flob makes of inputs whose Rust
-// answers must be the same: tests/go_vectors.rs runs it and compares.
+// answers must be the same: tests/go_vectors.rs runs it and compares. With
+// "fs" as its first argument it drives Go flob's OsStores instead (fs.go).
 //
 // Only flob's exported API and the standard library are used. Namespace
 // segments are what the OS store names its directories, read back from the
@@ -127,6 +128,10 @@ var labelKeys = []string{
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "fs" {
+		runFs(os.Args[2:])
+		return
+	}
 	out := output{Go: runtime.Version()}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, dep := range info.Deps {
