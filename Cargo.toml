@@ -1,0 +1,13 @@
+[package]
+name = "flob"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "Apache-2.0"
+description = "A content-addressable blob store: a blob's only key is its digest, and stores are namespaces over a shared pool. The Rust port of github.com/lesomnus/flob, on the same layouts."
+repository = "https://github.com/lesomnus/flob.rs"
+readme = "README.md"
+# Not published yet: the owner decides when.
+publish = false
+
+[dependencies]
