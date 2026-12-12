@@ -1169,7 +1169,7 @@ impl flob::Stream for Once {
 /// Sends `body` to the upload as a client would, with `headers` in place of
 /// the upload's own when given, and answers the status (0 when the request
 /// did not get an answer: a body that does not fill its length).
-fn send(up: &PresignedUpload, headers: Option<Vec<(String, String)>>, body: &[u8]) -> u16 {
+fn send(up: &PresignedUpload, headers: Option<Headers>, body: &[u8]) -> u16 {
     let headers = headers.unwrap_or_else(|| up.headers.clone());
     block_on(async {
         let client = common::s3mock::http();
@@ -1185,7 +1185,10 @@ fn send(up: &PresignedUpload, headers: Option<Vec<(String, String)>>, body: &[u8
     })
 }
 
-fn with(up: &PresignedUpload, name: &str, value: Option<&str>) -> Vec<(String, String)> {
+/// Request headers, by name and value, in order.
+type Headers = Vec<(String, String)>;
+
+fn with(up: &PresignedUpload, name: &str, value: Option<&str>) -> Headers {
     let mut h: Vec<(String, String)> = up
         .headers
         .iter()
@@ -1276,7 +1279,7 @@ fn presign_add_the_service_refuses_what_was_not_signed() {
     let n = UPLOADED.len();
     let other_sum = base64(&sha256(&other));
     let (fewer, more) = ((n - 1).to_string(), (n + 1).to_string());
-    let cases: Vec<(&str, Option<Vec<(String, String)>>, Vec<u8>, u16)> = vec![
+    let cases: Vec<(&str, Option<Headers>, Vec<u8>, u16)> = vec![
         ("other bytes of the same length", None, other.clone(), 400),
         (
             "other bytes with their own checksum",

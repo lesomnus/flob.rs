@@ -661,7 +661,10 @@ impl flob::Stream for Once {
     }
 }
 
-fn with(headers: &[(String, String)], name: &str, value: Option<&str>) -> Vec<(String, String)> {
+/// Request headers, by name and value, in order.
+type Headers = Vec<(String, String)>;
+
+fn with(headers: &[(String, String)], name: &str, value: Option<&str>) -> Headers {
     let mut h: Vec<(String, String)> = headers
         .iter()
         .filter(|(n, _)| !n.eq_ignore_ascii_case(name))
@@ -701,7 +704,7 @@ fn presigned_urls_across() {
     };
     let h = &up.headers;
     let (fewer, more) = ((n - 1).to_string(), (n + 1).to_string());
-    let cases: Vec<(&str, Vec<(String, String)>, Vec<u8>)> = vec![
+    let cases: Vec<(&str, Headers, Vec<u8>)> = vec![
         ("other bytes of the same length", h.clone(), other.clone()),
         (
             "other bytes with their own checksum",
