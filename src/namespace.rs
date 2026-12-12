@@ -93,13 +93,9 @@ fn plain(id: &str) -> bool {
         return false;
     }
     let b = base.as_bytes();
-    if b.len() == 4
+    !(b.len() == 4
         && (base.starts_with("COM") || base.starts_with("LPT"))
-        && (b'1'..=b'9').contains(&b[3])
-    {
-        return false;
-    }
-    true
+        && (b'1'..=b'9').contains(&b[3]))
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
