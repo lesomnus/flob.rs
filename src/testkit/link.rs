@@ -207,8 +207,8 @@ pub async fn link(new: &impl NewStores) {
         let stores = new.new_stores().await;
         let (source, target) = (stores.store("source"), stores.store("target"));
         let added = add(&*source, b"content").await.must(case, "add");
-        let wrapped_source = Exposing(Arc::new(Exposing(source.clone())));
-        let wrapped_target = Exposing(target.clone());
+        let wrapped_source = Exposing(Box::new(Exposing(Box::new(source.clone()))));
+        let wrapped_target = Exposing(Box::new(target.clone()));
         require_linker(case, &wrapped_target)
             .link(&added.digest, &wrapped_source)
             .await
@@ -218,11 +218,11 @@ pub async fn link(new: &impl NewStores) {
             .must(case, "stat target");
         check!(
             case,
-            as_linker(&Hiding(target.clone())).is_none(),
+            as_linker(&Hiding(Box::new(target.clone()))).is_none(),
             "found a Linker hidden by a decorator"
         );
         let fresh = stores.store("fresh");
-        let hidden_source = Hiding(source.clone());
+        let hidden_source = Hiding(Box::new(source.clone()));
         check_err!(
             case,
             require_linker(case, &*fresh)

@@ -26,7 +26,6 @@
 //! what stands in for it, and says so on the case.
 
 use core::future::Future;
-use std::sync::Arc;
 
 use crate::io;
 use crate::{
@@ -218,10 +217,10 @@ async fn require_missing(case: Case, store: &dyn Store, d: &Digest) {
 
 /// A decorator that exposes the store beneath through [`Store::inner`], as Go's
 /// observing decorators expose it through `Unwrap`.
-struct Exposing(Arc<dyn Store>);
+struct Exposing(Box<dyn Store>);
 
 /// A decorator that hides the store beneath: it has no [`Store::inner`].
-struct Hiding(Arc<dyn Store>);
+struct Hiding(Box<dyn Store>);
 
 macro_rules! decorate {
     ($ty:ident { $($extra:item)* }) => {

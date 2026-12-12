@@ -185,7 +185,7 @@ pub async fn pool_link(new: &impl NewStores) {
             .await
             .must(case, "add");
         let target = stores.store("target");
-        let wrapped = Exposing(target.clone());
+        let wrapped = Exposing(Box::new(target.clone()));
         require_pool_linker(case, &wrapped)
             .link_pool(&added.digest, None, Labels::new())
             .await
@@ -196,7 +196,7 @@ pub async fn pool_link(new: &impl NewStores) {
         require_missing(case, &*stores.store("secondary"), &added.digest).await;
         check!(
             case,
-            as_pool_linker(&Hiding(target.clone())).is_none(),
+            as_pool_linker(&Hiding(Box::new(target.clone()))).is_none(),
             "found a PoolLinker hidden by a decorator without inner"
         );
     }
