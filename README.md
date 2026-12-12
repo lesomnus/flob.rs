@@ -18,8 +18,9 @@ It tracks Go flob at commit
 [`3b99bae`](https://github.com/lesomnus/flob/commit/3b99bae747378eaa669354466549d3fdf653bff4).
 `tests/go` runs Go flob at that commit and `tests/go_vectors.rs` checks that
 both make the same of digests, namespace IDs and label keys; the `fs_*` tests
-run it on the directories the file system backend writes, and the `s3_*` tests
-on the bucket the S3 backend writes and on the requests it signs.
+run it on the directories the file system backend writes, the `s3_*` tests
+on the bucket the S3 backend writes and on the requests it signs, and
+`tests/opfs` in a browser, on the OPFS directory both write.
 
 ## Backends
 
@@ -28,7 +29,7 @@ on the bucket the S3 backend writes and on the requests it signs.
 | Memory (`MemStores`) | `mem` (default) | native, wasm32 | done |
 | File system (`FsStores`, Go's `OsStores`) | `fs` | Unix | done |
 | S3 (`S3Stores`, Go's `S3Stores`) | `s3` | native | done |
-| OPFS, the browser's Origin Private File System (Go's `OpfsStores`) | `opfs` | wasm32, in a dedicated worker | planned |
+| OPFS, the browser's Origin Private File System (`OpfsStores`, Go's `OpfsStores`) | `opfs` | wasm32, in a dedicated worker | done |
 
 There is no HTTP backend and no HTTP handler.
 
@@ -349,6 +350,160 @@ both ways and reads it whole and in ranges with the peak resident set under
 
 `FLOB_TEST_S3` is `http://<key>:<secret>@<host:port>/<bucket>`; CI does not set
 it and runs the rest.
+
+## OPFS backend
+
+`OpfsStores::open(root)` and `OpfsStores::with_directory(handle)` (feature
+`opfs`, off by default) keep a pool in a directory of the browser's Origin
+Private File System, on the layout of Go's `OpfsStores`, so Go compiled to
+js/wasm and Rust compiled to wasm32 serve one directory -- one at a time. Go's
+[opfs.md](https://github.com/lesomnus/flob/blob/3b99bae747378eaa669354466549d3fdf653bff4/opfs.md)
+is the layout's specification; what follows is what the port does. It builds
+on wasm32 only; on other targets the feature adds nothing. Its stores implement
+`Linker`, `PoolLinker` and `Walker`; the pool implements `Namespacer` and
+`Reclaimer`. There is no presigning: there is no URL to hand out.
+
+```rust,ignore
+// In a dedicated worker.
+let stores = flob::OpfsStores::open("payday/blobs").await?; // below navigator.storage.getDirectory()
+// or, with a directory handle already in hand:
+let stores = flob::OpfsStores::with_directory(dir).await?; // web_sys::FileSystemDirectoryHandle
+// ...
+stores.close(); // releases LOCK; dropping the pool and all it opened does too
+```
+
+```text
+<root>/LOCK                         empty; the opener holds an access handle on it
+<root>/data/<32 hex>                the bytes of one blob, under a random name
+<root>/blob/<algo>/<hex>            {"size":N,"data":"<32 hex>"}\n: which data file is the blob
+<root>/refs/<segment>/<algo>/<hex>  {"added":…,"size":N,"labels":{…}}\n, one line per change
+```
+
+### Where it runs, and one opener
+
+- **A dedicated worker only.** Every file is written and read through a
+  synchronous access handle (`FileSystemFileHandle.createSyncAccessHandle()`),
+  which browsers offer only there. Elsewhere -- a page's main thread, a shared
+  or service worker, Node -- opening answers `Error::Other` saying so, before
+  it touches anything. Only Chromium was tested (Playwright's headless shell
+  of `playwright-core` 1.62.1); Firefox and Safari have the handles too.
+- **`<root>/LOCK`.** Opening takes an access handle on it, in the default
+  (`readwrite`) mode, which is exclusive across the origin, and keeps it until
+  `close()` or until the pool, its stores and its readers are all dropped. A
+  second opener -- this worker, another one, another tab, Rust or Go -- gets
+  **`Error::InUse`** (Go's `ErrOpfsInUse`; a new variant of `Error`). After
+  `Worker.terminate()` the browser releases the handle a moment later, so an
+  opener that follows a terminated one retries `InUse` briefly. After `close()`
+  every operation answers `Error::Other` (`opfs: stores closed`), and so do the
+  readers it opened.
+- **Every operation is serialized**, as Go's are, by one lock per pool held
+  across its awaits: the record files are read and written under it. An add's
+  bytes and a reader's reads are not.
+
+### Writes and reads
+
+- **An add** streams into `data/<random>` through one handle, 1 MiB at a time
+  (one 1 MiB buffer, no JS copy: the handle writes from the module's memory),
+  hashing as it goes, flushes, verifies the digest, and only then, under the
+  lock, writes the blob record (unless the pool has the blob) and the marker.
+  An add of bytes the pool already holds removes its data file. Erasing the
+  last marker of a blob removes its record and then its data file at once.
+- **A label** appends one line where the last complete line ends, truncates
+  after it, and flushes; a line cut short before it is overwritten.
+- **Readers share one handle per data file**, as Go's do: a `readwrite` handle
+  is exclusive, so a second one on the same file would fail. Any number of
+  readers of one blob, at independent offsets, use it; reads go straight into
+  the caller's buffer at the reader's offset, so seeking costs nothing. The
+  handle closes when the last reader is dropped. While it is open no other
+  opener could touch the file anyway (only this pool holds the directory);
+  an erase of the blob meanwhile removes its record at once and its data file
+  a moment after the last reader is dropped, and the readers still read it
+  whole. The `readwrite-unsafe` and `read-only` modes are not used: Go does
+  not use them, and the shared handle makes them unnecessary.
+- **Open refuses a data file whose length is not its record's size**
+  (`Error::Other`, `opfs: blob <digest>: N bytes where its record says M`).
+- **A sweep** runs when the pool is opened and on `reclaim`: markers that hold
+  no record or whose blob has none; then records no marker references, each
+  before its data file; then data files no record names, unless an add of this
+  pool is writing one or a reader has it open. `reclaim` counts data files
+  removed and skips what this pool is writing whatever `grace` is (which must
+  still be positive).
+- **Records** are written byte for byte as Go's `json.Encoder` writes them,
+  and read as Go's `json.Unmarshal` reads them: member names matched without
+  regard to case, the last of a repeated member winning, `null` leaving a member
+  as it was, bytes that are not UTF-8 read as U+FFFD; `added` is RFC 3339 as
+  Go's `time.Parse` takes it, written in UTC to the millisecond (`Date.now()`,
+  Go's clock on js/wasm).
+
+### Where it differs from Go's
+
+- **Each line of a record file is decoded on its own.** Go decodes every line
+  into one value, so members of a later complete line that is not a valid
+  record (no writer makes one) leak into the earlier line it then takes.
+- **A directory where a record file is expected reads as absent**, as opfs.md
+  says a reader ignores it; Go's operation fails on it.
+- **An `added` time before 1970 reads as unknown** (`Info::added` is
+  `Error::Unsupported`): on wasm32 the crate's clock, `web_time::SystemTime`,
+  has no earlier time. No writer makes one.
+- **A dropped future** is the port's cancellation: an add dropped while it
+  writes or verifies closes its handle and removes its data file a moment
+  later; dropped while it publishes it leaves what a terminated worker would,
+  for the next sweep. Go sees a canceled context only between OPFS calls.
+- A read is not limited to 1 MiB and needs no JS-side buffer.
+
+### How it is tested
+
+`tests/opfs` runs in headless Chromium: `run.mjs` serves a page that starts
+dedicated workers -- the Rust store (`examples/opfs_harness.rs`, built by
+`wasm-bindgen --target web`) and Go flob's store at the pinned commit
+(`tests/go/opfs`, built for js/wasm with the toolchain's `wasm_exec.js`) --
+which answer the same commands, while the page reads and writes the OPFS
+itself through the async API, as a third implementation would.
+
+```sh
+cargo build --features opfs,testkit --target wasm32-unknown-unknown --example opfs_harness
+wasm-bindgen --target web --out-dir target/opfs/pkg target/wasm32-unknown-unknown/debug/examples/opfs_harness.wasm
+(cd tests/go && GOOS=js GOARCH=wasm go build -o ../../target/opfs/go.wasm ./opfs)
+(cd tests/opfs && npm ci && npx playwright-core install --only-shell chromium)
+node tests/opfs/run.mjs target/opfs/pkg target/opfs/go.wasm   # FLOB_OPFS_RUN=<regexp> picks tests
+```
+
+- `kit/*`: every case of `flob::testkit`, in a worker.
+- Go's own OPFS tests, ported: readers sharing a handle, an erase giving the
+  space back (also while a reader is open), a label cut short, a reclaim
+  beside an add in flight, a second opener (in the same worker, another worker,
+  and Go, both ways; `close` and dropping both release), wrong lengths.
+- `layout`: Go and the port run the same 50 operations -- adds, labels, links,
+  pool links, erasures, walks, reclaims, in namespaces with tricky IDs (empty,
+  `.`, `..`, `a/b`, NUL, `한글`, `~`, spaces, `%2F`, `CON`, `trailing.`) and
+  labels with escapes -- on two directories; the answers are alike, and so is
+  every file, byte for byte, but for `added` and the random data file names
+  (compared through the records that name them).
+- `cross/*`: one directory, both ways: one writes and closes, the other opens
+  and reads everything alike (`added` included), labels, erases (the last
+  reference and not), links, pool-links, reclaims and adds; the first reads
+  what it left.
+- `records read alike`: 65 markers and 8 blob records written by hand (case,
+  repeated members, `null`, numbers Go refuses, escapes, bytes that are not
+  UTF-8, torn and garbage lines, RFC 3339 edge cases) opened by both: the same
+  answers and the same files left after each one's sweep, but for the two
+  differences above.
+- `kill/*`: a worker terminated in an add (while writing the bytes, after
+  them, after the record), an erase (after the marker, after the record) and
+  an opening sweep (after each step), and Go terminated in an add; each time
+  the directory as left holds only whole, verified blobs, and reopened by the
+  port and by Go, the first blob is whole, the interrupted one absent from the
+  store and the pool, nothing is left over, and it can be added again.
+- `large`: 64 MiB added from a stream and read back in ranges and whole with
+  the wasm memory reported, and the space given back after erase and reclaim.
+
+### Dependencies (`opfs` only)
+
+| Crate | For |
+| --- | --- |
+| `web-sys` (`FileSystemDirectoryHandle`, `FileSystemFileHandle`, `FileSystemHandle`, `FileSystemSyncAccessHandle`, `FileSystemGetFileOptions`, `FileSystemGetDirectoryOptions`, `FileSystemReadWriteOptions`, `StorageManager`) | the File System API; none of these is behind `web_sys_unstable_apis` |
+| `js-sys` | `navigator.storage`, `crypto.getRandomValues`, `Date.now()`, a directory's entries |
+| `wasm-bindgen`, `wasm-bindgen-futures` | the bindings, and the promises awaited |
 
 ## Not ported
 

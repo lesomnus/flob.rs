@@ -67,6 +67,54 @@ jobs:
       - run: cargo build --locked --all-features --target wasm32-unknown-unknown
       - run: cargo test --locked --all-features --target wasm32-unknown-unknown --test contract
 
+  opfs:
+    name: test (OPFS in headless Chromium, beside Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tests/go/go.mod
+          cache-dependency-path: tests/go/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/opfs/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen of the version in Cargo.lock
+        run: |
+          v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          test -n "$v"
+          mkdir -p "$HOME/.local/wasm-bindgen"
+          curl -sSfL "https://github.com/rustwasm/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.local/wasm-bindgen" --strip-components=1
+          echo "$HOME/.local/wasm-bindgen" >> "$GITHUB_PATH"
+      - name: Install the runner and Chromium (playwright-core of package-lock.json)
+        working-directory: tests/opfs
+        run: |
+          npm ci
+          npx playwright-core install --with-deps --only-shell chromium
+      - name: Build the Rust side
+        run: |
+          cargo build --locked --features opfs,testkit --target wasm32-unknown-unknown --example opfs_harness
+          wasm-bindgen --target web --out-dir target/opfs/pkg target/wasm32-unknown-unknown/debug/examples/opfs_harness.wasm
+      - name: Build the Go side (Go flob at the commit tests/go/go.mod pins)
+        working-directory: tests/go
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: |
+          go vet ./opfs
+          go build -o ../../target/opfs/go.wasm ./opfs
+      - name: Test in dedicated workers of headless Chromium
+        run: |
+          go version
+          node tests/opfs/run.mjs target/opfs/pkg target/opfs/go.wasm
+
   msrv:
     name: check (MSRV 1.86)
     runs-on: ubuntu-latest
