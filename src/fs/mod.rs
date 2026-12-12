@@ -60,6 +60,7 @@ const LABELS: &str = "labels";
 #[derive(Clone, Debug)]
 pub struct FsStores {
     root: Arc<PathBuf>,
+    sync: bool,
 }
 
 /// One namespace of an [`FsStores`] (Go's `OsStore`).
@@ -68,6 +69,7 @@ pub struct FsStore {
     root: Arc<PathBuf>,
     id: String,
     repo: PathBuf,
+    sync: bool,
 }
 
 /// Runs `f` on the blocking pool.
@@ -94,7 +96,8 @@ fn lock_path(root: &Path, d: &Digest) -> PathBuf {
 
 fn ensure_stage(root: &Path) -> Result<PathBuf> {
     let p = root.join("stage");
-    sys::mkdir_all(&p).map_err(ctx("mkdir stage"))?;
+    // Not synced: nothing in stage/ is published.
+    sys::mkdir_all(&p, false).map_err(ctx("mkdir stage"))?;
     Ok(p)
 }
 
@@ -173,7 +176,30 @@ impl FsStores {
     pub fn new(root: impl Into<PathBuf>) -> FsStores {
         FsStores {
             root: Arc::new(root.into()),
+            sync: true,
         }
+    }
+
+    /// The pool on the same root, not syncing what it writes (Go's
+    /// `OsStores.WithoutSync`). By default an add, a link, a pool link or a
+    /// label syncs the bytes and labels it stages before naming them, and
+    /// each directory that gains a name, so that what it published outlives
+    /// a power loss; that is several syncs per call, most of the time of an
+    /// add of a small blob. Without them a crash of the machine (not of the
+    /// process) may lose what was published shortly before, or leave an
+    /// entry whose blob is not whole: for a cache that can fetch again, or a
+    /// root on a file system not kept across a reboot.
+    pub fn without_sync(mut self) -> FsStores {
+        self.sync = false;
+        self
+    }
+
+    /// For tests: `hook` is called with the path of each file or directory
+    /// about to be synced, by every pool of this process, until it is
+    /// replaced. `None` removes it.
+    #[cfg(feature = "testkit")]
+    pub fn set_test_sync_hook(hook: Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>) {
+        *sys::SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// The directory the pool is in.
@@ -187,6 +213,7 @@ impl FsStores {
             root: self.root.clone(),
             id: id.to_owned(),
             repo: self.root.join("repos").join(&*crate::namespace_segment(id)),
+            sync: self.sync,
         }
     }
 }
@@ -317,8 +344,9 @@ fn publish(
     labels: &Labels,
     temp: PathBuf,
     mut file: File,
+    sync: bool,
 ) -> Result<()> {
-    let result = publish_temp(root, entry, d, labels, &temp, &mut file);
+    let result = publish_temp(root, entry, d, labels, &temp, &mut file, sync);
     let _ = sys::remove_file(&temp);
     result
 }
@@ -330,8 +358,9 @@ fn publish_temp(
     labels: &Labels,
     temp: &Path,
     file: &mut File,
+    sync: bool,
 ) -> Result<()> {
-    file.sync_all().map_err(ctx("sync temp blob"))?;
+    sys::sync_file(sync, file, temp).map_err(ctx("sync temp blob"))?;
     let _lock = lock(root, d)?;
     check_dup(entry, d)?;
 
@@ -339,7 +368,7 @@ fn publish_temp(
     let stage = StageDir(Some(
         sys::create_temp_dir(&stage_root, "").map_err(ctx("mkdir temp at stage"))?,
     ));
-    sys::write_new(&stage.path().join(LABELS), &labels::encode(labels))
+    sys::write_new(sync, &stage.path().join(LABELS), &labels::encode(labels))
         .map_err(ctx("write labels"))?;
 
     let staged = stage.path().join(BLOB);
@@ -353,38 +382,38 @@ fn publish_temp(
                 }
                 // A reclaim took the temp file's name after the grace
                 // passed; the bytes are still the open file's.
-                copy_into(file, &staged).map_err(ctx("copy blob"))?;
+                copy_into(file, &staged, sync).map_err(ctx("copy blob"))?;
             }
             let dir = share.parent().expect("a share path has a parent");
-            sys::mkdir_all(dir).map_err(ctx("mkdir blob dir"))?;
+            sys::mkdir_all(dir, sync).map_err(ctx("mkdir blob dir"))?;
             fs::hard_link(&staged, &share).map_err(ctx("link blob to global path"))?;
-            sys::sync_dir(dir).map_err(ctx("sync blob dir"))?;
+            sys::sync_dir(sync, dir).map_err(ctx("sync blob dir"))?;
         }
         Err(e) => return Err(ctx("stat blob")(e)),
     }
-    place(stage, entry)
+    place(stage, entry, sync)
 }
 
-fn copy_into(file: &mut File, to: &Path) -> std::io::Result<()> {
+fn copy_into(file: &mut File, to: &Path, sync: bool) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(to)?;
     std::io::copy(file, &mut out)?;
-    out.sync_all()
+    sys::sync_file(sync, &out, to)
 }
 
 /// Stamps the staged directory, syncs it, renames it onto `entry`, and syncs
 /// the directory that now names it.
-fn place(stage: StageDir, entry: &Path) -> Result<()> {
+fn place(stage: StageDir, entry: &Path, sync: bool) -> Result<()> {
     let parent = entry.parent().expect("an entry has a parent");
-    sys::mkdir_all(parent).map_err(ctx("mkdir repo"))?;
+    sys::mkdir_all(parent, sync).map_err(ctx("mkdir repo"))?;
     sys::stamp(stage.path()).map_err(ctx("stamp entry"))?;
-    sys::sync_dir(stage.path()).map_err(ctx("sync stage"))?;
+    sys::sync_dir(sync, stage.path()).map_err(ctx("sync stage"))?;
     sys::move_stage_to_repo(stage.path(), entry).map_err(ctx("move from stage to repo"))?;
     stage.published();
-    sys::sync_dir(parent).map_err(ctx("sync repo"))?;
+    sys::sync_dir(sync, parent).map_err(ctx("sync repo"))?;
     Ok(())
 }
 
@@ -405,17 +434,23 @@ fn try_cleanup(root: &Path, d: &Digest) -> std::io::Result<bool> {
 
 /// Writes `labels` to the open temp file `temp` and renames it onto the
 /// entry's labels: Go's `Label`.
-fn put_labels(entry: &Path, temp: &Path, mut file: File, labels: &Labels) -> Result<()> {
+fn put_labels(
+    entry: &Path,
+    temp: &Path,
+    mut file: File,
+    labels: &Labels,
+    sync: bool,
+) -> Result<()> {
     file.write_all(&labels::encode(labels))
         .map_err(ctx("write labels"))?;
-    file.sync_all().map_err(ctx("write labels"))?;
+    sys::sync_file(sync, &file, temp).map_err(ctx("write labels"))?;
     drop(file);
     match fs::rename(temp, entry.join(LABELS)) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotExist),
         Err(e) => return Err(ctx("move labels to repo")(e)),
     }
-    sys::sync_dir(entry).map_err(ctx("sync entry"))
+    sys::sync_dir(sync, entry).map_err(ctx("sync entry"))
 }
 
 impl Store for FsStore {
@@ -481,7 +516,8 @@ impl Store for FsStore {
 
             let (path, file) = temp.into_parts();
             let (root, labels, digest) = (self.root.clone(), meta.labels.clone(), d.clone());
-            run(move || publish(&root, &entry, &digest, &labels, path, file)).await?;
+            let sync = self.sync;
+            run(move || publish(&root, &entry, &digest, &labels, path, file, sync)).await?;
             Ok(Meta {
                 digest: d,
                 size,
@@ -525,7 +561,7 @@ impl Store for FsStore {
     }
 
     fn label<'a>(&'a self, digest: &'a Digest, labels: Labels) -> BoxFuture<'a, Result<()>> {
-        let (root, entry) = (self.root.clone(), self.entry(digest));
+        let (root, entry, sync) = (self.root.clone(), self.entry(digest), self.sync);
         Box::pin(run(move || {
             // Existence is the blob file's, as for stat and open. No lock:
             // the rename is atomic (Go's `Label`).
@@ -535,7 +571,7 @@ impl Store for FsStore {
             let stage = ensure_stage(&root)?;
             let (temp, file) =
                 sys::create_temp_file(&stage, "", 0o600).map_err(ctx("create temp at stage"))?;
-            let res = put_labels(&entry, &temp, file, &labels);
+            let res = put_labels(&entry, &temp, file, &labels, sync);
             if res.is_err() {
                 let _ = sys::remove_file(&temp);
             }
@@ -578,6 +614,7 @@ impl Linker for FsStore {
             let (root, source_root) = (self.root.clone(), source.root.clone());
             let (source_entry, entry, d) =
                 (source.entry(digest), self.entry(digest), digest.clone());
+            let sync = self.sync;
             run(move || {
                 let same = sys::abs_clean(&root).map_err(ctx("resolve destination root"))?
                     == sys::abs_clean(&source_root).map_err(ctx("resolve source root"))?;
@@ -593,7 +630,7 @@ impl Linker for FsStore {
                 let stage = StageDir(Some(
                     sys::create_temp_dir(&stage_root, "link-").map_err(ctx("create link stage"))?,
                 ));
-                sys::write_new(&stage.path().join(LABELS), &labels::encode(&labels))
+                sys::write_new(sync, &stage.path().join(LABELS), &labels::encode(&labels))
                     .map_err(ctx("write labels"))?;
                 // Pin the source inode before publishing: a concurrent erase
                 // removes it first (NotExist) or leaves it alive here.
@@ -602,7 +639,7 @@ impl Linker for FsStore {
                     Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotExist),
                     Err(e) => return Err(ctx("link source blob")(e)),
                 }
-                place(stage, &entry)?;
+                place(stage, &entry, sync)?;
                 Ok(Meta {
                     digest: d,
                     size,
@@ -626,6 +663,7 @@ impl PoolLinker for FsStore {
         labels: Labels,
     ) -> BoxFuture<'a, Result<Meta>> {
         let (root, entry, d) = (self.root.clone(), self.entry(digest), digest.clone());
+        let sync = self.sync;
         Box::pin(run(move || {
             let _lock = lock(&root, &d)?;
             check_dup(&entry, &d)?;
@@ -648,14 +686,14 @@ impl PoolLinker for FsStore {
             let stage = StageDir(Some(
                 sys::create_temp_dir(&stage_root, "link-").map_err(ctx("create link stage"))?,
             ));
-            sys::write_new(&stage.path().join(LABELS), &labels::encode(&labels))
+            sys::write_new(sync, &stage.path().join(LABELS), &labels::encode(&labels))
                 .map_err(ctx("write labels"))?;
             match fs::hard_link(&share, stage.path().join(BLOB)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotExist),
                 Err(e) => return Err(ctx("link pool blob")(e)),
             }
-            place(stage, &entry)?;
+            place(stage, &entry, sync)?;
             Ok(Meta {
                 digest: d,
                 size: m.len(),
@@ -774,8 +812,12 @@ impl Namespacer for FsStores {
 }
 
 /// Removes what sits in `stage/` untouched for longer than `grace`: what a
-/// writer killed in the middle of an add, a link or a label left there. Go
-/// leaves those for good.
+/// writer killed in the middle of an add, a link or a label left there, as
+/// Go's `sweepStage` does. An entry's time is its modification time and, for a
+/// directory, the newest of its own and those of what is directly in it:
+/// writing a file in a directory does not touch the directory's time, and
+/// Go's adopt stamps its staged directory with the adoption time, which may
+/// be long past, just before it moves it.
 fn sweep_stage(root: &Path, before: SystemTime) -> Result<()> {
     let rd = match fs::read_dir(root.join("stage")) {
         Ok(rd) => rd,
@@ -793,7 +835,12 @@ fn sweep_stage(root: &Path, before: SystemTime) -> Result<()> {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(ctx("stat stage")(e)),
         };
-        if m.modified().map_err(ctx("stat stage"))? >= before {
+        let touched = match touched(&entry.path(), &m) {
+            Ok(t) => t,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(ctx("stat stage")(e)),
+        };
+        if touched >= before {
             continue;
         }
         let res = if m.is_dir() {
@@ -804,6 +851,23 @@ fn sweep_stage(root: &Path, before: SystemTime) -> Result<()> {
         res.map_err(ctx("remove stage leftover"))?;
     }
     Ok(())
+}
+
+/// The newest modification time of `p` (whose metadata is `m`) and, when it
+/// is a directory, of what is directly in it.
+fn touched(p: &Path, m: &fs::Metadata) -> std::io::Result<std::time::SystemTime> {
+    let mut t = m.modified()?;
+    if m.is_dir() {
+        for e in fs::read_dir(p)? {
+            let m = match e.and_then(|e| e.metadata()) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            t = t.max(m.modified()?);
+        }
+    }
+    Ok(t)
 }
 
 fn reclaim(root: &Path, grace: Duration) -> core::result::Result<usize, ReclaimError> {
@@ -839,9 +903,10 @@ impl Reclaimer for FsStores {
     /// Removes a blob in `share/` that no namespace links any more -- what an
     /// erase interrupted before its cleanup, or an add that stopped after
     /// linking it, leaves -- once its bytes are older than `grace`, under its
-    /// lock, as Go does. Before that, it removes what has sat in `stage/` for
-    /// longer than `grace`, which Go does not: a killed writer's files, whose
-    /// link to a blob would otherwise keep the blob from ever being reclaimed.
+    /// lock, as Go does. Before that, as Go does too, it removes what has sat in
+    /// `stage/` untouched for longer than `grace`: a killed writer's files,
+    /// whose link to a blob would otherwise keep the blob from ever being
+    /// reclaimed.
     fn reclaim(&self, grace: Duration) -> BoxFuture<'_, Result<usize, ReclaimError>> {
         let root = self.root.clone();
         Box::pin(async move {

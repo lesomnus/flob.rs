@@ -15,7 +15,7 @@ Rust server can serve the same stored data a Go server wrote, so:
   is Go's `flobtest`, ported case by case, and every backend here passes it.
 
 It tracks Go flob at commit
-[`3b99bae`](https://github.com/lesomnus/flob/commit/3b99bae747378eaa669354466549d3fdf653bff4).
+[`69abd1e`](https://github.com/lesomnus/flob/commit/69abd1e40043fd50d479df1a97c9c428eb64ea3d).
 `tests/go` runs Go flob at that commit and `tests/go_vectors.rs` checks that
 both make the same of digests, namespace IDs and label keys; the `fs_*` tests
 run it on the directories the file system backend writes, the `s3_*` tests
@@ -123,6 +123,23 @@ other targets (Windows, wasm32) the feature adds nothing. Its stores implement
   is then linked into `share/`), stamps the directory and renames it onto the
   entry. A link or a pool link does the same through `stage/link-<n>/`, and a
   label writes `stage/<n>` and renames it onto the entry's `labels`.
+- **Syncs**, as Go's: the staged bytes and the labels before any name is given
+  to them, the staged directory before it is moved, the directory that gains
+  the entry after, and the parent of each directory made on the way; a label's
+  file before its rename and the entry after. `FsStores::without_sync()` (Go's
+  `OsStores.WithoutSync`) leaves them out, where a crash of the machine may
+  lose what was published shortly before it; syncing is the default. The port
+  also syncs `share/`'s directory after linking a new blob there, which Go
+  does not need: losing that link loses deduplication, never an entry.
+- **A reclaim**, as Go's, first removes what has sat in `stage/` untouched for
+  longer than `grace` -- what a writer killed in the middle of an add, a link
+  or a label left, among it a staged link that would keep a blob's count at
+  two -- then the blobs in `share/` that no entry links and that are older than
+  `grace`, under each one's lock. An entry of `stage/` is as old as the newest
+  of its own time and those of what is directly in it, so a live writer's
+  staged directory, which Go's adopt stamps with a past time, is never taken.
+  What is swept is not counted; `uploads/` (Go's staged uploads) is left
+  alone.
 - **Locks** are Go's: `flock(2)`, exclusive, on `locks/<digest>` opened
   `O_CREAT|O_RDONLY` with mode 0600 and never removed, tried again after 1 ms,
   doubling up to 100 ms. An add's publish, a link, a pool link, the cleanup of
@@ -137,19 +154,9 @@ other targets (Windows, wasm32) the feature adds nothing. Its stores implement
 
 ### Where it differs from Go's
 
-- **It syncs.** The bytes are synced before any name is given to them, the
-  labels file before it is linked, and each directory that gains a name after
-  it does. Go syncs none of these, so a power loss can leave a Go-written blob
-  under its digest with fewer bytes. The layout is the same.
 - **It does not copy a staged blob.** Go writes the bytes to a temporary file,
   then copies them into the staged directory; the port renames the temporary
   file there. The result is the same file, written once.
-- **Its reclaim also sweeps `stage/`.** It removes what has sat in `stage/` for
-  longer than `grace` before it looks at `share/`. Go never removes anything
-  there, so a writer killed after linking a blob into `share/` leaves a staged
-  link that keeps the count at two, and Go's reclaim never takes that blob.
-  What is swept is not counted. Anything under `uploads/` (Go's staged uploads)
-  is left alone.
 - **Link counts are read on every Unix.** Go reads them on Linux only; on other
   systems its erase always removes the link in `share/`, and its reclaim
   answers `ErrUnimplemented`.
@@ -186,7 +193,7 @@ one bucket of AWS S3 or an S3-compatible service (versitygw, MinIO) on the layou
 Go server and a Rust server can serve one bucket. It builds on native targets;
 on wasm32 the feature adds nothing. Its stores implement `Linker`,
 `PoolLinker`, `Presigner`, `UploadPresigner` and `Walker`; the pool implements
-`Namespacer` and `Reclaimer`. Go's [s3.md](https://github.com/lesomnus/flob/blob/3b99bae747378eaa669354466549d3fdf653bff4/s3.md)
+`Namespacer` and `Reclaimer`. Go's [s3.md](https://github.com/lesomnus/flob/blob/69abd1e40043fd50d479df1a97c9c428eb64ea3d/s3.md)
 describes the design; what follows is what the port does.
 
 ```text
@@ -291,10 +298,6 @@ both ways and reads it whole and in ranges with the peak resident set under
 
 ### Where it differs from Go's
 
-- **An empty blob adds.** Go's add of a blob of no bytes fails on a real
-  service: its `PUT` of nothing goes out chunked, and S3 and MinIO want a
-  `Content-Length` (`411 MissingContentLength`). The port sends
-  `Content-Length: 0`; Go reads the result.
 - **A prefix with a `.` or `..` segment is refused**: a URL would not keep it,
   and Go's requests would go to another key than the one it lists.
 - **Labels whose keys differ only in case** are one metadata header, as in Go;
@@ -387,7 +390,7 @@ session tokens (versitygw issues them only through its IAM service).
 `opfs`, off by default) keep a pool in a directory of the browser's Origin
 Private File System, on the layout of Go's `OpfsStores`, so Go compiled to
 js/wasm and Rust compiled to wasm32 serve one directory -- one at a time. Go's
-[opfs.md](https://github.com/lesomnus/flob/blob/3b99bae747378eaa669354466549d3fdf653bff4/opfs.md)
+[opfs.md](https://github.com/lesomnus/flob/blob/69abd1e40043fd50d479df1a97c9c428eb64ea3d/opfs.md)
 is the layout's specification; what follows is what the port does. It builds
 on wasm32 only; on other targets the feature adds nothing. Its stores implement
 `Linker`, `PoolLinker` and `Walker`; the pool implements `Namespacer` and
@@ -467,11 +470,6 @@ stores.close(); // releases LOCK; dropping the pool and all it opened does too
 
 ### Where it differs from Go's
 
-- **Each line of a record file is decoded on its own.** Go decodes every line
-  into one value, so members of a later complete line that is not a valid
-  record (no writer makes one) leak into the earlier line it then takes.
-- **A directory where a record file is expected reads as absent**, as opfs.md
-  says a reader ignores it; Go's operation fails on it.
 - **An `added` time before 1970 reads as unknown** (`Info::added` is
   `Error::Unsupported`): on wasm32 the crate's clock, `web_time::SystemTime`,
   has no earlier time. No writer makes one.
@@ -516,8 +514,11 @@ node tests/opfs/run.mjs target/opfs/pkg target/opfs/go.wasm   # FLOB_OPFS_RUN=<r
 - `records read alike`: 65 markers and 8 blob records written by hand (case,
   repeated members, `null`, numbers Go refuses, escapes, bytes that are not
   UTF-8, torn and garbage lines, RFC 3339 edge cases) opened by both: the same
-  answers and the same files left after each one's sweep, but for the two
-  differences above.
+  answers and the same files left after each one's sweep, but for the `added`
+  time before 1970 above.
+- `directory at a record`: a directory where a marker, and where a blob
+  record a marker names, should be: both read it as absent alike, erase and
+  reclaim without failing, and leave the directories.
 - `kill/*`: a worker terminated in an add (while writing the bytes, after
   them, after the record), an erase (after the marker, after the record) and
   an opening sweep (after each step), and Go terminated in an add; each time

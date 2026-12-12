@@ -2,8 +2,8 @@ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/gofrs/flock v0.13.0 h1:95JolYOvGMqeH31+FC7D2+uULf6mG61mEZ/A8dRYMzw=
 github.com/gofrs/flock v0.13.0/go.mod h1:jxeyy9R1auM5S6JYDBhDt+E2TCo7DkratH4Pgi8P+Z0=
-github.com/lesomnus/flob v0.0.0-20261212083555-3b99bae74737 h1:OJqTP9m1uIKJICImt2ari5s9tGPBFytXJSwPQYHY4hg=
-github.com/lesomnus/flob v0.0.0-20261212083555-3b99bae74737/go.mod h1:DYOvhlXZp1sondz2ig+d8oGPCkZ5F3uA9tBxxVamFLw=
+github.com/lesomnus/flob v0.0.0-20261212203925-69abd1e40043 h1:BP3edy+q7Lwcd6zLfrEC4OQK89r4f9qPKAtlZdJo0bQ=
+github.com/lesomnus/flob v0.0.0-20261212203925-69abd1e40043/go.mod h1:DYOvhlXZp1sondz2ig+d8oGPCkZ5F3uA9tBxxVamFLw=
 github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=
 github.com/opencontainers/go-digest v1.0.0/go.mod h1:0JzlMkj0TRzQZfJkVvzbP0HBR3IKzErnv2BNG4W4MAM=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
