@@ -64,6 +64,8 @@ mod labels;
 #[cfg(feature = "mem")]
 mod mem;
 mod namespace;
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+mod s3;
 mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -78,6 +80,11 @@ pub use labels::{Labels, canonical_label_key};
 #[cfg(feature = "mem")]
 pub use mem::{MemStore, MemStores};
 pub use namespace::{NamespaceError, namespace_id, namespace_segment};
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+pub use s3::{
+    Clock, Credentials, CredentialsError, CredentialsFn, CredentialsProvider, S3Config,
+    S3DirectAdd, S3Store, S3Stores,
+};
 pub use store::{
     AddMeta, Linker, Meta, Namespacer, PoolLinker, PresignedUpload, Presigner, Reclaimer, Store,
     Stores, Unimplemented, UploadPresigner, Walker, as_linker, as_namespacer, as_pool_linker,

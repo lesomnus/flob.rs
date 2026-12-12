@@ -1,6 +1,9 @@
 //! What the file system tests share: fresh roots under Cargo's target tmp.
 #![allow(dead_code)]
 
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+pub mod s3mock;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

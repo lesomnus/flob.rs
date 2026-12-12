@@ -87,6 +87,8 @@ func kind(err error) string {
 		return "digest_mismatch"
 	case errors.Is(err, flob.ErrIncompatibleStore):
 		return "incompatible"
+	case errors.Is(err, flob.ErrPresignUnavailable):
+		return "presign_unavailable"
 	default:
 		return "other: " + err.Error()
 	}
