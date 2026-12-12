@@ -240,6 +240,7 @@ dependencies = [
  "futures-executor",
  "futures-io",
  "httpdate",
+ "js-sys",
  "reqwest",
  "rustix",
  "rustls",
@@ -247,7 +248,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
+ "web-sys",
  "web-time",
 ]
 

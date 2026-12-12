@@ -1,0 +1,12 @@
+{
+  "name": "flob-rs-opfstest",
+  "private": true,
+  "description": "Runs flob.rs's OPFS tests, and Go flob's OPFS store beside it, in dedicated workers of headless Chromium",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright-core": "1.62.1"
+  }
+}

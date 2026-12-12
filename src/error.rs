@@ -39,6 +39,10 @@ pub enum Error {
     /// [`crate::Reclaimer::reclaim`] refuses a grace of zero, which could take a
     /// blob an add is still committing.
     NoGrace,
+    /// Another opener holds the directory: in this worker, another worker or
+    /// another tab of the origin, in this port or in Go (Go's `ErrOpfsInUse`).
+    /// Only the constructors of `OpfsStores` answer it (feature `opfs`).
+    InUse,
     /// The reader given to an add, or the backend's own I/O, failed.
     Io(std::io::Error),
     /// Any other failure of a backend.
@@ -66,6 +70,7 @@ impl fmt::Display for Error {
             Error::NoGrace => f.write_str(
                 "reclaim: a grace of nothing reclaims a blob an Add is still committing",
             ),
+            Error::InUse => f.write_str("opfs: the directory is held by another opener"),
             Error::Io(e) => write!(f, "read: {e}"),
             Error::Other(e) => fmt::Display::fmt(e, f),
         }

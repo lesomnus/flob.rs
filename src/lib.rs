@@ -64,6 +64,14 @@ mod labels;
 #[cfg(feature = "mem")]
 mod mem;
 mod namespace;
+#[cfg(all(feature = "opfs", target_arch = "wasm32"))]
+mod opfs;
+// The record files of the OPFS layout: plain Rust, built on every target so
+// its tests run natively; only the store (wasm32) uses it.
+#[cfg(feature = "opfs")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[path = "opfs/record.rs"]
+mod opfs_record;
 #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 mod s3;
 mod store;
@@ -80,6 +88,11 @@ pub use labels::{Labels, canonical_label_key};
 #[cfg(feature = "mem")]
 pub use mem::{MemStore, MemStores};
 pub use namespace::{NamespaceError, namespace_id, namespace_segment};
+#[cfg(all(feature = "opfs", feature = "testkit", target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use opfs::TestHook as OpfsTestHook;
+#[cfg(all(feature = "opfs", target_arch = "wasm32"))]
+pub use opfs::{OpfsStore, OpfsStores};
 #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 pub use s3::{
     Clock, Credentials, CredentialsError, CredentialsFn, CredentialsProvider, S3Config,
