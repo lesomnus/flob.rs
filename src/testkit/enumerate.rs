@@ -255,8 +255,15 @@ pub async fn added(new: &impl NewStores) {
     let first = walked_at(case, &*source, &m.digest).await;
     within(case, "walk", first, before, after);
 
-    // A duplicate add keeps the time; a label advances it.
+    // A duplicate add keeps the time; a label advances it. A pool may keep
+    // the time in whole seconds (an S3 service may list `LastModified` so;
+    // versitygw and SeaweedFS do): then the label waits for the next second,
+    // or it could not be told from the add.
     spin(Duration::from_millis(20));
+    if first == whole_second(first) {
+        let next = first + Duration::from_secs(1);
+        spin(next.duration_since(SystemTime::now()).unwrap_or_default());
+    }
     check_err!(
         case,
         add(&*source, b"content").await,
