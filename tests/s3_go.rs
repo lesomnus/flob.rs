@@ -5,9 +5,10 @@
 //! erases left, and a URL either presigns the other's pool takes.
 //!
 //! It needs the service of `FLOB_TEST_S3`
-//! (`http://<key>:<secret>@<host:port>/<bucket>`, MinIO on the node) and the
-//! program of `tests/go`; without either it is skipped, so CI, which has no
-//! service, does not run it. Each test works under a prefix of its own.
+//! (`http://<key>:<secret>@<host:port>/<bucket>`, versitygw in CI) and the
+//! program of `tests/go`; without either it is skipped, unless
+//! `FLOB_REQUIRE_S3` and `FLOB_REQUIRE_GO` are set, as CI's `s3` job sets
+//! them. Each test works under a prefix of its own.
 
 #![cfg(not(target_arch = "wasm32"))]
 

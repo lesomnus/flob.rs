@@ -1,10 +1,11 @@
 //! The S3 backend on a real service (`FLOB_TEST_S3`,
-//! `http://<key>:<secret>@<host:port>/<bucket>`; MinIO on the node): the
+//! `http://<key>:<secret>@<host:port>/<bucket>`; versitygw in CI): the
 //! contract of `flob::testkit`, credentials that run out, and a large blob
 //! streamed in and read back in ranges without the process growing with it.
 //!
-//! Without `FLOB_TEST_S3` every test is skipped, so CI, which has no service,
-//! does not run them. The bucket must exist (`tests/s3_go.rs` makes it).
+//! Without `FLOB_TEST_S3` every test is skipped, unless `FLOB_REQUIRE_S3` is
+//! set, as CI's `s3` job sets it; the other jobs have no service and skip
+//! them. The bucket must exist (`tests/s3_go.rs` makes it; CI makes it first).
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -54,10 +55,13 @@ contract!(
 );
 
 /// `pool_link` labels each claimant with its own ID, `"한글!"` among them, and
-/// S3 keeps only US-ASCII in metadata: MinIO stores that value and answers it
-/// RFC 2047-encoded (`=?UTF-8?q?=ED=95=9C=EA=B8=80!?=`), which Go flob reads
-/// back as it is too (`tests/s3_go.rs` compares the two). So on a service
-/// the case runs up to that claimant and must fail there, and only there.
+/// S3 user metadata is US-ASCII on the wire. A service either keeps the raw
+/// UTF-8 bytes and answers them back (versitygw, SeaweedFS, Garage: the case
+/// passes whole), or answers the value RFC 2047-encoded (MinIO and Silo
+/// `=?UTF-8?q?=ED=95=9C=EA=B8=80!?=`, RustFS `=?UTF-8?B?7ZWc6riAIQ==?=`),
+/// which flob reads back as it is, as Go flob does (`tests/s3_go.rs` compares
+/// the two). So the case passes, or fails at that claimant and only there,
+/// on an encoded word that decodes to the ID.
 #[test]
 fn pool_link() {
     if service_config("").is_none() {
@@ -70,20 +74,71 @@ fn pool_link() {
         let stores = S3Stores::new(service_config(&prefix).unwrap()).unwrap();
         async move { stores }
     };
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block_on(testkit::pool_link(&new_stores))
-    }))
-    .expect_err("pool_link passed: MinIO keeps non-ASCII metadata now; run the case whole");
+    })) else {
+        eprintln!("pool_link: the service keeps non-ASCII metadata as it is");
+        return;
+    };
     let msg = panic
         .downcast_ref::<String>()
         .cloned()
         .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default();
+    let word = msg
+        .strip_prefix("flob contract pool_link/sha256 lifecycle: \"한글\" after link_pool:")
+        .and_then(|rest| rest.split("\"Owner\": [\"").nth(1))
+        .and_then(|rest| rest.split("\"]").next());
     assert!(
-        msg.starts_with("flob contract pool_link/sha256 lifecycle: \"한글\" after link_pool:")
-            && msg.contains("=?UTF-8?q?=ED=95=9C=EA=B8=80!?="),
+        word.and_then(rfc2047_utf8).as_deref() == Some("한글!"),
         "pool_link failed otherwise: {msg}"
     );
+    eprintln!("pool_link: the service answers non-ASCII metadata RFC 2047-encoded: {word:?}");
+}
+
+/// The text of one RFC 2047 encoded word in UTF-8 (`=?UTF-8?Q?…?=` or
+/// `=?UTF-8?B?…?=`, either case), or `None` when `s` is not one.
+fn rfc2047_utf8(s: &str) -> Option<String> {
+    let inner = s.strip_prefix("=?")?.strip_suffix("?=")?;
+    let mut parts = inner.splitn(3, '?');
+    let (charset, encoding, text) = (parts.next()?, parts.next()?, parts.next()?);
+    if !charset.eq_ignore_ascii_case("utf-8") {
+        return None;
+    }
+    let bytes = match encoding {
+        "Q" | "q" => {
+            let mut out = Vec::new();
+            let mut b = text.bytes();
+            while let Some(c) = b.next() {
+                match c {
+                    b'_' => out.push(b' '),
+                    b'=' => {
+                        let hex = [b.next()?, b.next()?];
+                        out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        "B" | "b" => {
+            const A: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+            for c in text.trim_end_matches('=').bytes() {
+                acc = (acc << 6) | A.iter().position(|&a| a == c)? as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((acc >> bits) as u8);
+                    acc &= (1 << bits) - 1;
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    String::from_utf8(bytes).ok()
 }
 
 /// Credentials that run out: a presigned URL does not outlive them, and once

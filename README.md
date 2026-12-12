@@ -181,7 +181,7 @@ other targets (Windows, wasm32) the feature adds nothing. Its stores implement
 ## S3 backend
 
 `S3Stores::new(S3Config { .. })` (feature `s3`, off by default) keeps a pool in
-one bucket of AWS S3 or an S3-compatible service (MinIO) on the layout of Go's
+one bucket of AWS S3 or an S3-compatible service (versitygw, MinIO) on the layout of Go's
 `S3Stores`, with the same requests in the same order, signed the same way, so a
 Go server and a Rust server can serve one bucket. It builds on native targets;
 on wasm32 the feature adds nothing. Its stores implement `Linker`,
@@ -287,7 +287,7 @@ writes it to `spool_dir` first, so that directory has to hold the largest blob
 times the adds in flight (on a tmpfs, that is memory). A reader holds what
 reqwest has buffered of one response. `tests/s3_service.rs` adds a 256 MiB blob
 both ways and reads it whole and in ranges with the peak resident set under
-10 MiB on MinIO.
+10 MiB on MinIO and on versitygw.
 
 ### Where it differs from Go's
 
@@ -309,10 +309,13 @@ both ways and reads it whole and in ranges with the peak resident set under
   nothing, speaks HTTP/1.1 and decodes nothing. Both take a proxy from
   `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. TLS key exchange is X25519 or ECDHE
   on ring; Go's offers X25519MLKEM768 too.
-- **Non-ASCII label values** go out as raw UTF-8 bytes, as Go's do; MinIO
-  stores them and answers them RFC 2047-encoded (`=?UTF-8?q?…?=`), which both
-  read back as they are. S3 keeps only US-ASCII in metadata, and 2 KiB of it
-  (`MetadataTooLarge` past that, after the blob is stored, in both).
+- **Non-ASCII label values** go out as raw UTF-8 bytes, as Go's do. What
+  comes back depends on the service: versitygw and SeaweedFS answer the raw
+  bytes; MinIO (and Silo) answer them RFC 2047-encoded (`=?UTF-8?q?…?=`),
+  RustFS as `=?UTF-8?B?…?=`; both read back whatever came, as it is. S3 user
+  metadata is US-ASCII on the wire, and 2 KiB of it (`MetadataTooLarge` past
+  that, after the blob is stored, in both; versitygw and MinIO enforce it,
+  RustFS and SeaweedFS do not).
 
 ### How it is tested
 
@@ -345,11 +348,38 @@ both ways and reads it whole and in ranges with the peak resident set under
   refused as lesomnus/flob#61 found MinIO refuse them, linked and read by the
   other, presigned downloads of each read by plain `GET`s.
 - `tests/s3_service.rs` (with `FLOB_TEST_S3`): the contract on the service
-  (`pool_link` up to its non-ASCII label, above), credentials that run out,
-  and a 256 MiB blob streamed, spooled and read with its peak memory reported.
+  (`pool_link` whole, or up to its non-ASCII label where the service answers
+  it RFC 2047-encoded, above), credentials that run out, and a 256 MiB blob
+  streamed, spooled and read with its peak memory reported.
 
-`FLOB_TEST_S3` is `http://<key>:<secret>@<host:port>/<bucket>`; CI does not set
-it and runs the rest.
+#### The service tests
+
+`FLOB_TEST_S3` is `http://<key>:<secret>@<host:port>/<bucket>`, path-style, the
+bucket already made. Without it the two service test files skip each test;
+with `FLOB_REQUIRE_S3` set they fail instead. CI's `s3` job runs them on
+[Versity S3 Gateway](https://github.com/versity/versitygw) (versitygw, Apache
+2.0), a single Go binary serving a directory: `tests/versitygw.sh` pins its
+release by version and SHA-256, checks the archive on every use, starts it on
+`127.0.0.1:7070` and makes the bucket with `curl --aws-sigv4`. On Linux x86_64:
+
+```sh
+tests/versitygw.sh start /tmp/flob-s3        # prints FLOB_TEST_S3=http://…
+export FLOB_TEST_S3=http://flobtestkey:flobtestsecret0123456789@127.0.0.1:7070/flob-test
+cargo test --all-features --test s3_service --test s3_go
+tests/versitygw.sh stop /tmp/flob-s3
+```
+
+Any service that passes them will do; they were run on MinIO
+`RELEASE.2025-10-15T17-29-55Z` (built from source), versitygw 1.12.0, Silo
+(MinIO's fork) `RELEASE.2026-12-07T07-00-00Z` and RustFS 1.0.7, which pass;
+SeaweedFS 4.57 fails `namespaces` (an emptied prefix stays listed as a common
+prefix), Garage 2.6.0 has no conditional `PUT` (`If-None-Match: *` stores) and
+s3proxy 4.3.0 refuses a signed non-ASCII metadata value and a 256 MiB `PUT`.
+versitygw is the strictest of them: it refuses a signature scoped to another
+region, an unsigned `x-amz-*` header on a header-signed request, and metadata
+over 2 KiB, as S3 does. What CI does not cover: virtual-hosted addressing
+(versitygw has it with `--virtual-domain`; the tests use path-style) and
+session tokens (versitygw issues them only through its IAM service).
 
 ## OPFS backend
 

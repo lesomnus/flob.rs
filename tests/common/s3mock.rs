@@ -1133,11 +1133,16 @@ pub async fn collect<T, S: flob::Stream<Item = flob::Result<T>> + Unpin + ?Sized
 }
 
 /// The real service of `FLOB_TEST_S3` (`http://<key>:<secret>@<host:port>/<bucket>`),
-/// path-style: `None`, and the test skipped, when it is not set.
+/// path-style: `None`, and the test skipped, when it is not set; a failure
+/// instead when `FLOB_REQUIRE_S3` is set, as CI's service job sets it.
 pub fn service_config(prefix: &str) -> Option<flob::S3Config> {
-    let raw = std::env::var("FLOB_TEST_S3")
-        .ok()
-        .filter(|s| !s.is_empty())?;
+    let Some(raw) = std::env::var("FLOB_TEST_S3").ok().filter(|s| !s.is_empty()) else {
+        assert!(
+            std::env::var_os("FLOB_REQUIRE_S3").is_none(),
+            "FLOB_REQUIRE_S3 is set and FLOB_TEST_S3 is not: no service to test on"
+        );
+        return None;
+    };
     let u = reqwest::Url::parse(&raw).expect("FLOB_TEST_S3 is a URL");
     let endpoint = format!(
         "{}://{}{}",

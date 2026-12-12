@@ -48,6 +48,35 @@ jobs:
         env:
           FLOB_REQUIRE_GO: "1"
 
+  s3:
+    name: test (S3 on versitygw, beside Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tests/go/go.mod
+          cache-dependency-path: tests/go/go.sum
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache the versitygw release tests/versitygw.sh pins
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/flob-s3/versitygw_*.tar.gz
+          key: versitygw-${{ hashFiles('tests/versitygw.sh') }}
+      - name: Start versitygw on loopback and make the bucket (its SHA-256 checked)
+        run: tests/versitygw.sh start ~/.cache/flob-s3 >> "$GITHUB_ENV"
+      - name: cargo test of the service tests (they fail without the service or Go)
+        run: cargo test --locked --all-features --test s3_service --test s3_go -- --test-threads=4
+        env:
+          FLOB_REQUIRE_S3: "1"
+          FLOB_REQUIRE_GO: "1"
+      - name: The server's log
+        if: failure()
+        run: cat ~/.cache/flob-s3/run/log
+
   wasm:
     name: test (wasm32, Node)
     runs-on: ubuntu-latest
