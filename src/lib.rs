@@ -56,6 +56,8 @@
 
 mod digest;
 mod error;
+#[cfg(all(feature = "fs", unix))]
+mod fs;
 mod info;
 mod io;
 mod labels;
@@ -68,6 +70,8 @@ pub mod testkit;
 
 pub use digest::{Algorithm, Digest, DigestError, Hasher};
 pub use error::{Error, ReclaimError, Result};
+#[cfg(all(feature = "fs", unix))]
+pub use fs::{FsStore, FsStores};
 pub use info::{Info, Loader, loader};
 pub use io::{BlobReader, Source};
 pub use labels::{Labels, canonical_label_key};

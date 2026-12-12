@@ -16,6 +16,9 @@ publish = false
 default = ["mem"]
 # The in-memory backend.
 mem = []
+# The file system backend, `FsStores` (Go's `OsStores`), on the same directory
+# layout. Unix only; on other targets, wasm32 included, the feature adds nothing.
+fs = ["dep:blocking", "dep:rustix"]
 # The contract kit, `flob::testkit`, for a backend's own tests.
 testkit = []
 
@@ -28,6 +31,20 @@ futures-io = "0.3.31"
 sha2 = "0.11"
 # `SystemTime` that also works on wasm32, where `std`'s panics.
 web-time = "1.1"
+
+# `fs`: the pool that runs blocking file I/O off the caller's executor, whatever
+# the executor is (smol's; it does not need smol).
+[target.'cfg(unix)'.dependencies.blocking]
+version = "1.6"
+optional = true
+
+# `fs`: flock(2) on the per-digest lock files, opened as Go's gofrs/flock opens
+# them (O_CREAT|O_RDONLY, 0600), without unsafe code.
+[target.'cfg(unix)'.dependencies.rustix]
+version = "1"
+optional = true
+default-features = false
+features = ["std", "fs"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 futures-executor = "0.3.31"
@@ -42,3 +59,27 @@ required-features = ["mem", "testkit"]
 
 [[test]]
 name = "go_vectors"
+
+[[test]]
+name = "fs_contract"
+required-features = ["fs", "testkit"]
+
+[[test]]
+name = "fs_go"
+required-features = ["fs"]
+
+[[test]]
+name = "fs"
+required-features = ["fs"]
+
+[[test]]
+name = "fs_process"
+required-features = ["fs"]
+
+[[test]]
+name = "fs_large"
+required-features = ["fs"]
+
+# The large-blob test hashes 768 MiB; unoptimized SHA-2 would take minutes.
+[profile.dev.package.sha2]
+opt-level = 3

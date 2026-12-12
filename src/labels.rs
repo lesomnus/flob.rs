@@ -179,7 +179,7 @@ pub fn canonical_label_key(key: &str) -> Cow<'_, str> {
 }
 
 /// `tchar` of RFC 7230, which Go's `validHeaderFieldByte` accepts.
-fn is_token_byte(b: u8) -> bool {
+pub(crate) fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
