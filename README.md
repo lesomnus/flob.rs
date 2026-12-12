@@ -111,6 +111,8 @@ other targets (Windows, wasm32) the feature adds nothing. Its stores implement
   the file ending them. A value with a control byte other than tab is written
   as given and then reads in neither Go nor Rust (the labels fail to load; the
   blob is unaffected). A value Go reads that is not UTF-8 fails to load here.
+  A file that ends in the middle of a continued line reads as Go 1.27 reads
+  it, without that line; Go 1.26 keeps it. No writer makes such a file.
 - **Added time** is the entry directory's modification time. An add, a link or
   a pool link sets it when it publishes, and a label's rename moves it.
 - **An add** streams into `stage/flob-<n>` while hashing. Under the digest's
@@ -165,7 +167,7 @@ other targets (Windows, wasm32) the feature adds nothing. Its stores implement
   answer alike; each reads both roots as the other does (namespaces, walk,
   stat, open, labels, added time, link counts); the two roots are the same but
   for times, labels files byte for byte; each one's reclaim finds the orphans
-  the other's erasures left; and 36 labels files are written and read alike.
+  the other's erasures left; and 35 labels files are written and read alike.
 - `tests/fs_process.rs`: writers of both killed at points across an add, from
   the first byte to after its end, never leave other bytes under a digest's
   name; two processes (the port twice, or the port and Go) adding the same

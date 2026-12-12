@@ -244,7 +244,8 @@ mod tests {
             decode(b"a b: v").unwrap().raw("a b"),
             Some(&["v".to_owned()][..])
         );
-        // The end of the data in a continued line drops that line, as Go does.
+        // The end of the data in a continued line drops that line, as Go
+        // 1.27 does (1.26 keeps it).
         assert_eq!(decode(b"a: 1\r\nb: 2\r\n  ").unwrap().raw("B"), None);
         for bad in [
             &b" a: 1"[..],

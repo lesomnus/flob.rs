@@ -403,9 +403,12 @@ var labelWrites = []map[string][]string{
 	{"Empty": {}},
 }
 
+// labelReads are labels files to read. Not among them: one that ends in the
+// middle of a continued line ("k: v\r\nl: w\r\n  "), which Go 1.27 reads
+// without its last line and Go 1.26 with it, as "w ". No writer makes one.
 var labelReads = []string{
 	"", "A: 1\r\n", "a: 1\nB:2\r\n", "a: 1\r\nA: 2\r\n", "k: v\r\n  continued\r\n", "k: v\r\n\tcontinued\r\n",
-	"k: v\r\n\r\nafter: blank\r\n", "k: v", "k: v\r\nl: w\r\n  ", "k: v\r\n  \r\n", " leading: space\r\n", "no colon\r\n",
+	"k: v\r\n\r\nafter: blank\r\n", "k: v", "k: v\r\n  \r\n", " leading: space\r\n", "no colon\r\n",
 	": empty key\r\n", "a b: spaced key\r\n", "k\x01: ctl key\r\n", "k: nul\x00\r\n", "k: del\x7f\r\n", "k: cr\rin\r\n",
 	"k: \xc3\xa9\r\n", "k: \xff\r\n", "X-Foo: bar\r\n\r\n", "foo-bar: Mixed\r\nFOO-BAR: again\r\n", "k:\r\n", "k:    \t value \t \r\n",
 }
