@@ -21,7 +21,7 @@ jobs:
     name: fmt and clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -32,21 +32,47 @@ jobs:
         run: cargo clippy --locked --all-features --all-targets --target wasm32-unknown-unknown -- -D warnings
 
   test:
-    name: test (native)
+    name: test (native, Go vectors)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tests/go/go.mod
+          cache-dependency-path: tests/go/go.sum
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --all-features
+      - name: cargo test (go_vectors runs tests/go, and fails without Go)
+        run: cargo test --locked --all-features
+        env:
+          FLOB_REQUIRE_GO: "1"
 
   wasm:
-    name: build (wasm32)
+    name: test (wasm32, Node)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-test-runner of the wasm-bindgen in Cargo.lock
+        run: |
+          v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          test -n "$v"
+          mkdir -p "$HOME/.local/wasm-bindgen"
+          curl -sSfL "https://github.com/rustwasm/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.local/wasm-bindgen" --strip-components=1
+          echo "$HOME/.local/wasm-bindgen" >> "$GITHUB_PATH"
       - run: cargo build --locked --all-features --target wasm32-unknown-unknown
+      - run: cargo test --locked --all-features --target wasm32-unknown-unknown --test contract
+
+  msrv:
+    name: check (MSRV 1.86)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.86 --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.86 check --locked --all-features
+      - run: cargo +1.86 check --locked --all-features --target wasm32-unknown-unknown

@@ -7,7 +7,38 @@ license = "Apache-2.0"
 description = "A content-addressable blob store: a blob's only key is its digest, and stores are namespaces over a shared pool. The Rust port of github.com/lesomnus/flob, on the same layouts."
 repository = "https://github.com/lesomnus/flob.rs"
 readme = "README.md"
+keywords = ["cas", "content-addressable", "blob", "storage", "digest"]
+categories = ["filesystem", "wasm"]
 # Not published yet: the owner decides when.
 publish = false
 
+[features]
+default = ["mem"]
+# The in-memory backend.
+mem = []
+# The contract kit, `flob::testkit`, for a backend's own tests.
+testkit = []
+
 [dependencies]
+# The `Stream` an enumeration returns.
+futures-core = "0.3.31"
+# `AsyncRead`/`AsyncSeek`, the I/O traits of `add` and `open`.
+futures-io = "0.3.31"
+# sha256, sha384 and sha512, the algorithms a digest may name.
+sha2 = "0.11"
+# `SystemTime` that also works on wasm32, where `std`'s panics.
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures-executor = "0.3.31"
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[[test]]
+name = "contract"
+required-features = ["mem", "testkit"]
+
+[[test]]
+name = "go_vectors"
