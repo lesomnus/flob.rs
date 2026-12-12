@@ -198,7 +198,7 @@ impl FsStores {
     /// about to be synced, by every pool of this process, until it is
     /// replaced. `None` removes it.
     #[cfg(feature = "testkit")]
-    pub fn set_test_sync_hook(hook: Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>) {
+    pub fn set_test_sync_hook(hook: Option<sys::SyncHook>) {
         *sys::SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 

@@ -471,15 +471,13 @@ fn syncs_what_it_publishes() {
         })));
     }
     let take = |seen: &Seen, case: &str| -> Vec<(String, bool, bool)> {
-        let mut v = seen.lock().unwrap();
-        let out = v
-            .drain(..)
+        let all = std::mem::take(&mut *seen.lock().unwrap());
+        all.into_iter()
             .filter_map(|(p, s, e)| {
                 let p = p.strip_prefix(case).ok()?.to_string_lossy().into_owned();
                 Some((p, s, e))
             })
-            .collect();
-        out
+            .collect()
     };
     let find = |v: &[(String, bool, bool)], f: &dyn Fn(&str) -> bool| {
         v.iter().find(|(p, _, _)| f(p)).cloned()
