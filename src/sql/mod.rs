@@ -16,17 +16,16 @@
 mod queries;
 
 use core::fmt;
-use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use blocking::Task;
 use diesel::connection::Connection;
 use diesel::sql_types::{BigInt, Binary, Bool, Integer, Nullable, Text};
 use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query};
+use event_listener::Listener as _;
 
 use crate::header as labels;
 use crate::io::read;
@@ -117,6 +116,13 @@ pub struct SqlConfig {
     /// The largest blob an add takes; a larger one is [`Error::BlobTooLarge`].
     /// 64 MiB by default; `None` takes any.
     pub max_blob_size: Option<u64>,
+    /// The most connections the pool has open at once, in use or idle; `None`
+    /// (the default) bounds nothing, as Go's `*sql.DB` by default. An
+    /// operation past the bound waits for a connection to come back rather
+    /// than fail or open another. No connection is held while flob waits on
+    /// its caller, so a slow upload or reader does not hold one. `Some(0)` is
+    /// refused.
+    pub max_open: Option<usize>,
 }
 
 impl SqlConfig {
@@ -129,6 +135,7 @@ impl SqlConfig {
             table_prefix: DEFAULT_PREFIX.to_owned(),
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_blob_size: Some(DEFAULT_MAX_BLOB_SIZE),
+            max_open: None,
         }
     }
 }
@@ -139,6 +146,7 @@ impl fmt::Debug for SqlConfig {
             .field("table_prefix", &self.table_prefix)
             .field("chunk_size", &self.chunk_size)
             .field("max_blob_size", &self.max_blob_size)
+            .field("max_open", &self.max_open)
             .finish_non_exhaustive()
     }
 }
@@ -192,7 +200,10 @@ impl fmt::Debug for SqlStore {
 
 struct Inner {
     connect: SqlConnector,
-    idle: Mutex<Vec<SqlConnection>>,
+    slots: Mutex<Slots>,
+    /// Notified when a connection comes back or a slot is given up.
+    freed: event_listener::Event,
+    max_open: Option<usize>,
     prefix: String,
     chunk_size: usize,
     max_blob_size: Option<u64>,
@@ -481,65 +492,113 @@ fn size_of(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::other(format!("sql: a size of {n}")))
 }
 
-impl Inner {
-    fn connection(&self) -> Result<SqlConnection> {
-        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        match idle {
-            Some(c) => Ok(c),
-            None => (self.connect)().map_err(|e| sql_error("connect", e)),
+/// The connections of a pool: the idle ones, and how many are open, idle or
+/// in use (each counts against [`SqlConfig::max_open`]).
+struct Slots {
+    idle: Vec<SqlConnection>,
+    open: usize,
+}
+
+/// One open slot of the pool, with its connection once it has one. Dropping
+/// it puts the connection back among the idle ones, or gives the slot up.
+struct Lease {
+    inner: Arc<Inner>,
+    conn: Option<SqlConnection>,
+}
+
+impl Lease {
+    /// The connection, opened with the connector if the slot has none yet.
+    fn conn(&mut self) -> Result<&mut SqlConnection> {
+        if self.conn.is_none() {
+            let c = (self.inner.connect)().map_err(|e| sql_error("connect", e))?;
+            self.conn = Some(c);
         }
+        Ok(self.conn.as_mut().expect("a connection"))
     }
 
-    /// Runs `f` on a connection, here, and puts the connection back unless
-    /// the database failed.
-    fn with<T>(
-        &self,
+    /// Closes the connection, which the database failed on.
+    fn discard(&mut self) {
+        self.conn = None;
+    }
+
+    /// Runs `f` on the connection, here, and keeps the connection unless the
+    /// database failed.
+    fn run<T>(
+        mut self,
         what: &'static str,
         f: impl FnOnce(&mut SqlConnection, &Inner) -> Result<T, Fail>,
     ) -> Result<T> {
-        let mut c = self.connection()?;
-        match f(&mut c, self) {
-            Ok(v) => {
-                self.put_back(c);
-                Ok(v)
+        let inner = self.inner.clone();
+        let res = f(self.conn()?, &inner);
+        match res {
+            Ok(v) => Ok(v),
+            Err(Fail::Flob(e)) => Err(e),
+            Err(Fail::Db(e)) => {
+                self.discard();
+                Err(sql_error(what, e))
             }
-            Err(Fail::Flob(e)) => {
-                self.put_back(c);
-                Err(e)
-            }
-            Err(Fail::Db(e)) => Err(sql_error(what, e)),
         }
     }
+}
 
-    fn put_back(&self, c: SqlConnection) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.len() < MAX_IDLE {
-            idle.push(c);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
+        match self.conn.take() {
+            Some(c) if slots.idle.len() < MAX_IDLE => slots.idle.push(c),
+            _ => slots.open -= 1,
         }
+        drop(slots);
+        self.inner.freed.notify(usize::MAX);
     }
+}
 
-    /// Removes what an add staged and did not publish. Its chunks go with its
-    /// row, or, if a reclaim took the row first, on their own; a row that was
-    /// published after all keeps them (Go's `dropStaged`).
-    fn drop_staged(&self, id: &str) -> Result<()> {
-        self.with("drop staged blob", |conn, inner| {
-            tx!(conn, inner, |c, q| {
-                let n = sql_query(&q.blob_drop_staged)
-                    .bind::<Text, _>(id)
-                    .execute(c)?;
-                if n == 0 {
-                    let there = sql_query(&q.blob_exists)
-                        .bind::<Text, _>(id)
-                        .get_result::<One>(c)
-                        .optional()?;
-                    if there.is_some() {
-                        return Ok(());
-                    }
-                }
-                sql_query(&q.chunk_delete).bind::<Text, _>(id).execute(c)?;
-                Ok(())
-            })
+impl Inner {
+    /// An idle connection, or a new slot if the bound allows one.
+    fn try_lease(self: &Arc<Inner>) -> Option<Lease> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = match slots.idle.pop() {
+            Some(c) => Some(c),
+            None if self.max_open.is_none_or(|max| slots.open < max) => {
+                slots.open += 1;
+                None
+            }
+            None => return None,
+        };
+        Some(Lease {
+            inner: self.clone(),
+            conn,
         })
+    }
+
+    /// A slot of the pool, waiting for one to come back past the bound.
+    /// Dropping the future while it waits takes nothing.
+    async fn lease(self: &Arc<Inner>) -> Lease {
+        loop {
+            if let Some(l) = self.try_lease() {
+                return l;
+            }
+            let listener = self.freed.listen();
+            if let Some(l) = self.try_lease() {
+                return l;
+            }
+            listener.await;
+        }
+    }
+
+    /// [`Inner::lease`], blocking the thread: for what runs detached on the
+    /// blocking pool.
+    fn lease_blocking(self: &Arc<Inner>) -> Lease {
+        loop {
+            if let Some(l) = self.try_lease() {
+                return l;
+            }
+            let listener = self.freed.listen();
+            if let Some(l) = self.try_lease() {
+                return l;
+            }
+            listener.wait();
+        }
     }
 
     /// Whether the meta table holds the schema this version knows (Go's
@@ -559,14 +618,37 @@ impl Inner {
     }
 }
 
-/// Runs `f` on a connection of `inner` on the blocking pool.
+/// Runs `f` on a connection of `inner` on the blocking pool, once the pool
+/// has one for it.
 async fn run<T: Send + 'static>(
     inner: &Arc<Inner>,
     what: &'static str,
     f: impl FnOnce(&mut SqlConnection, &Inner) -> Result<T, Fail> + Send + 'static,
 ) -> Result<T> {
-    let inner = inner.clone();
-    blocking::unblock(move || inner.with(what, f)).await
+    let lease = inner.lease().await;
+    blocking::unblock(move || lease.run(what, f)).await
+}
+
+/// Removes what an add staged and did not publish. Its chunks go with its
+/// row, or, if a reclaim took the row first, on their own; a row that was
+/// published after all keeps them (Go's `dropStaged`).
+fn drop_staged(conn: &mut SqlConnection, inner: &Inner, id: &str) -> Result<(), Fail> {
+    tx!(conn, inner, |c, q| {
+        let n = sql_query(&q.blob_drop_staged)
+            .bind::<Text, _>(id)
+            .execute(c)?;
+        if n == 0 {
+            let there = sql_query(&q.blob_exists)
+                .bind::<Text, _>(id)
+                .get_result::<One>(c)
+                .optional()?;
+            if there.is_some() {
+                return Ok(());
+            }
+        }
+        sql_query(&q.chunk_delete).bind::<Text, _>(id).execute(c)?;
+        Ok(())
+    })
 }
 
 impl SqlStores {
@@ -579,6 +661,9 @@ impl SqlStores {
                 cfg.table_prefix
             )));
         }
+        if cfg.max_open == Some(0) {
+            return Err(Error::other("sql: max_open must be at least 1"));
+        }
         if cfg.chunk_size == 0 || cfg.chunk_size > MAX_CHUNK_SIZE {
             return Err(Error::other(
                 "sql: chunk size must be between 1 byte and 1GiB",
@@ -588,7 +673,12 @@ impl SqlStores {
         Ok(SqlStores {
             inner: Arc::new(Inner {
                 connect: cfg.connect,
-                idle: Mutex::new(Vec::new()),
+                slots: Mutex::new(Slots {
+                    idle: Vec::new(),
+                    open: 0,
+                }),
+                freed: event_listener::Event::new(),
+                max_open: cfg.max_open,
                 chunk_size: cfg.chunk_size,
                 max_blob_size: cfg.max_blob_size,
                 #[cfg(feature = "sql-postgres")]
@@ -772,8 +862,10 @@ impl Staged {
     /// the blob to a reclaim.
     async fn discard(mut self) {
         if let Some(id) = self.id.take() {
-            let inner = self.inner.clone();
-            let _ = blocking::unblock(move || inner.drop_staged(&id)).await;
+            let _ = run(&self.inner, "drop staged blob", move |conn, inner| {
+                drop_staged(conn, inner, &id)
+            })
+            .await;
         }
     }
 }
@@ -785,7 +877,10 @@ impl Drop for Staged {
         if let Some(id) = self.id.take() {
             let inner = self.inner.clone();
             blocking::unblock(move || {
-                let _ = inner.drop_staged(&id);
+                let lease = inner.lease_blocking();
+                let _ = lease.run("drop staged blob", |conn, inner| {
+                    drop_staged(conn, inner, &id)
+                });
             })
             .detach();
         }
@@ -1257,8 +1352,8 @@ impl PoolLinker for SqlStore {
     }
 }
 
-/// Reads the page of rows after a key, on the blocking pool.
-type PageLoader<R> = Arc<dyn Fn(&str) -> Result<Vec<R>> + Send + Sync>;
+/// Reads the page of rows after a key.
+type PageLoader<R> = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<R>>> + Send + Sync>;
 
 /// A stream of rows read a page of [`PAGE`] at a time on the blocking pool,
 /// each page only once its rows are read, so a loop body may use the pool
@@ -1269,7 +1364,7 @@ struct Paged<R, T> {
     map: Box<dyn FnMut(R) -> Option<T> + Send>,
     after: String,
     ready: VecDeque<T>,
-    task: Option<Task<Result<Vec<R>>>>,
+    task: Option<BoxFuture<'static, Result<Vec<R>>>>,
     done: bool,
 }
 
@@ -1287,11 +1382,10 @@ impl<R: Send + 'static, T> futures_core::Stream for Paged<R, T> {
                 return Poll::Ready(None);
             }
             if this.task.is_none() {
-                let (load, after) = (this.load.clone(), this.after.clone());
-                this.task = Some(blocking::unblock(move || load(&after)));
+                this.task = Some((this.load)(this.after.clone()));
             }
             let task = this.task.as_mut().expect("a page is being read");
-            let page = match Pin::new(task).poll(cx) {
+            let page = match task.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(page) => page,
             };
@@ -1322,13 +1416,16 @@ impl Walker for SqlStore {
     /// order; size and time come with them, labels are read when asked for.
     fn walk(&self) -> BoxStream<'_, Result<Info>> {
         let (inner, ns) = (self.inner.clone(), self.ns.clone());
-        let load = move |after: &str| {
-            let (ns, after) = (ns.clone(), after.to_owned());
-            inner.with("walk", move |conn, inner| {
-                on!(conn, inner, |c, q| Ok(sql_query(&q.ref_page)
-                    .bind::<Text, _>(&ns)
-                    .bind::<Text, _>(&after)
-                    .load::<RefRow>(c)?))
+        let load = move |after: String| -> BoxFuture<'static, Result<Vec<RefRow>>> {
+            let (inner, ns) = (inner.clone(), ns.clone());
+            Box::pin(async move {
+                run(&inner, "walk", move |conn, inner| {
+                    on!(conn, inner, |c, q| Ok(sql_query(&q.ref_page)
+                        .bind::<Text, _>(&ns)
+                        .bind::<Text, _>(&after)
+                        .load::<RefRow>(c)?))
+                })
+                .await
             })
         };
         let store = self.clone();
@@ -1358,12 +1455,15 @@ impl Namespacer for SqlStores {
     /// skips it.
     fn namespaces(&self) -> BoxStream<'_, Result<String>> {
         let inner = self.inner.clone();
-        let load = move |after: &str| {
-            let after = after.to_owned();
-            inner.with("namespaces", move |conn, inner| {
-                on!(conn, inner, |c, q| Ok(sql_query(&q.namespace_page)
-                    .bind::<Text, _>(&after)
-                    .load::<NsRow>(c)?))
+        let load = move |after: String| -> BoxFuture<'static, Result<Vec<NsRow>>> {
+            let inner = inner.clone();
+            Box::pin(async move {
+                run(&inner, "namespaces", move |conn, inner| {
+                    on!(conn, inner, |c, q| Ok(sql_query(&q.namespace_page)
+                        .bind::<Text, _>(&after)
+                        .load::<NsRow>(c)?))
+                })
+                .await
             })
         };
         Box::pin(Paged {
@@ -1473,6 +1573,7 @@ mod tests {
             ("long prefix", &|c| c.table_prefix = "a".repeat(49)),
             ("no chunk size", &|c| c.chunk_size = 0),
             ("huge chunk size", &|c| c.chunk_size = (1 << 30) + 1),
+            ("no connections", &|c| c.max_open = Some(0)),
         ] {
             assert!(with(f).is_err(), "{name}: accepted");
         }

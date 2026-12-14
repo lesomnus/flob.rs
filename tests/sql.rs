@@ -917,3 +917,165 @@ fn dropped_add_leaves_no_rows() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Counts the live connections of a connector: dropped with its connection.
+struct LiveGuard(Arc<AtomicUsize>);
+
+impl diesel::connection::Instrumentation for LiveGuard {
+    fn on_connection_event(&mut self, _: diesel::connection::InstrumentationEvent<'_>) {}
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many connections a counting connector has live, and the most it had.
+#[derive(Clone, Default)]
+struct Live {
+    now: Arc<AtomicUsize>,
+    max: Arc<AtomicUsize>,
+    /// While set, opening a connection waits for a message.
+    gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    /// How many opens have reached the gate.
+    at_gate: Arc<AtomicUsize>,
+}
+
+/// A pool on a fresh SQLite file whose connector counts live connections,
+/// with `max_open`.
+fn bounded(max_open: usize, live: &Live) -> (common::TempRoot, SqlStores) {
+    use diesel::Connection;
+    use diesel::connection::SimpleConnection;
+    let tmp = common::TempRoot::new("sql-bounded");
+    let path = tmp.sub("flob.db").to_str().unwrap().to_owned();
+    let live = live.clone();
+    let mut cfg = flob::SqlConfig::new(move || {
+        if let Some(gate) = &*live.gate.lock().unwrap() {
+            live.at_gate.fetch_add(1, Ordering::SeqCst);
+            gate.recv().unwrap();
+        }
+        let mut c = diesel::SqliteConnection::establish(&path)?;
+        // No sync per commit: these tests count connections, and the disk
+        // they would keep busy is the other tests' too.
+        c.batch_execute(
+            "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF;",
+        )
+        .map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
+        let n = live.now.fetch_add(1, Ordering::SeqCst) + 1;
+        live.max.fetch_max(n, Ordering::SeqCst);
+        c.set_instrumentation(LiveGuard(live.now.clone()));
+        Ok(flob::SqlConnection::Sqlite(c))
+    });
+    cfg.max_open = Some(max_open);
+    (tmp, SqlStores::new(cfg).unwrap())
+}
+
+/// Runs `f` on a thread, failing if it takes longer than a minute: a pool that
+/// lost a slot would wait forever.
+fn within_a_minute<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("{what}: did not finish; the pool lost a slot"))
+}
+
+/// Concurrent adds, reads, walks and stats from more threads than the bound:
+/// all complete, and no more connections than the bound are ever live.
+fn hammer(p: &SqlStores, threads: usize) {
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            scope.spawn(move || {
+                let s = p.sql_store(&format!("t{t}"));
+                for i in 0..3 {
+                    let content = format!("blob {t} {i}");
+                    let m = add(&s, content.as_bytes()).unwrap();
+                    assert_eq!(read(&s, &m.digest).unwrap(), content.as_bytes());
+                    block_on(s.stat(&m.digest)).unwrap();
+                }
+                let mut walk = s.walk();
+                let mut n = 0;
+                while let Some(info) = next(&mut walk) {
+                    info.unwrap();
+                    n += 1;
+                }
+                assert_eq!(n, 3);
+            });
+        }
+    });
+}
+
+/// `max_open` bounds the connections open at once; past it, operations wait
+/// and complete.
+#[test]
+fn max_open_bounds_connections() {
+    let live = Live::default();
+    let (_tmp, p) = bounded(2, &live);
+    block_on(p.init()).unwrap();
+    let p2 = p.clone();
+    within_a_minute("8 threads on 2 connections", move || hammer(&p2, 8));
+    let max = live.max.load(Ordering::SeqCst);
+    assert!(max <= 2, "{max} connections live at once");
+    assert!(max >= 1);
+    eprintln!("8 threads, at most {max} connections live");
+}
+
+/// A future dropped while it waits for a connection takes none with it.
+#[test]
+fn max_open_cancelled_waiter_takes_nothing() {
+    let live = Live::default();
+    let (_tmp, p) = bounded(1, &live);
+    // Init takes the one slot and waits in the connector.
+    let (open, gate) = mpsc::channel();
+    *live.gate.lock().unwrap() = Some(gate);
+    let p2 = p.clone();
+    let holder = std::thread::spawn(move || block_on(p2.init()));
+    while live.at_gate.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Waiters, polled until they wait, then dropped.
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let s = p.sql_store("a");
+    let d = Digest::from_bytes(b"none");
+    for _ in 0..5 {
+        let mut waiting = s.stat(&d);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(waiting);
+    }
+    open.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    *live.gate.lock().unwrap() = None;
+    // The bound still admits its one connection, over and over.
+    let p2 = p.clone();
+    within_a_minute("after dropped waiters", move || hammer(&p2, 3));
+    assert!(live.max.load(Ordering::SeqCst) <= 1);
+}
+
+/// A connection closed after a database error gives its slot back.
+#[test]
+fn max_open_slot_comes_back_after_a_database_error() {
+    let live = Live::default();
+    let (_tmp, p) = bounded(2, &live);
+    // No tables: every stat fails in the database, and closes its connection.
+    let d = Digest::from_bytes(b"none");
+    for _ in 0..6 {
+        match block_on(p.sql_store("a").stat(&d)) {
+            Err(Error::Other(_)) => {}
+            other => panic!("stat without tables = {other:?}"),
+        }
+    }
+    assert_eq!(
+        live.now.load(Ordering::SeqCst),
+        0,
+        "a failed connection stays"
+    );
+    let p2 = p.clone();
+    within_a_minute("after database errors", move || {
+        block_on(p2.init()).unwrap();
+        hammer(&p2, 4);
+    });
+    assert!(live.max.load(Ordering::SeqCst) <= 2);
+}

@@ -351,6 +351,7 @@ dependencies = [
  "blocking",
  "bytes",
  "diesel",
+ "event-listener",
  "futures-channel",
  "futures-core",
  "futures-executor",

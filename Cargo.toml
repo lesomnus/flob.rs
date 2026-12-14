@@ -42,8 +42,8 @@ opfs = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-s
 # either makes the backend; with both it speaks to either. The caller opens the
 # connections (see `SqlConfig`). Native targets only; on wasm32 the features
 # add nothing.
-sql-sqlite = ["dep:diesel", "diesel/sqlite", "dep:blocking", "dep:getrandom"]
-sql-postgres = ["dep:diesel", "diesel/postgres", "dep:blocking", "dep:getrandom"]
+sql-sqlite = ["dep:diesel", "diesel/sqlite", "dep:blocking", "dep:event-listener", "dep:getrandom"]
+sql-postgres = ["dep:diesel", "diesel/postgres", "dep:blocking", "dep:event-listener", "dep:getrandom"]
 # The contract kit, `flob::testkit`, for a backend's own tests.
 testkit = []
 
@@ -128,6 +128,13 @@ optional = true
 version = "2.3"
 optional = true
 default-features = false
+
+# `sql-sqlite`, `sql-postgres`: waiting for a connection past
+# `SqlConfig::max_open`, on any executor (already `blocking`'s, through
+# async-channel).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.event-listener]
+version = "5.4"
+optional = true
 
 # `sql-sqlite`, `sql-postgres`: the random ID of a blob row, as Go's
 # `crypto/rand` makes it.

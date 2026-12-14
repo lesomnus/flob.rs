@@ -425,6 +425,10 @@ the database failed on. It sets nothing on a connection: SQLite's busy timeout
 (without one, concurrent writers fail with "database is locked" rather than
 wait) and journal mode, PostgreSQL's statement timeout and `search_path`, are
 the connector's to set, as Go leaves them to whoever opened the `*sql.DB`.
+`SqlConfig::max_open` bounds the connections open at once, in use or idle, as
+`SetMaxOpenConns` does on a `*sql.DB`: past it an operation waits for one to
+come back rather than open another, a connection dropped after a database
+error frees its place, and a dropped future that was waiting takes none.
 Two pools are one database to `Linker` when their connectors are one `Arc` and
 their prefixes are equal.
 
@@ -440,6 +444,7 @@ executor drives it.
 | `table_prefix` | `flob_` | Before every table's name, so that pools can share a database. `a-z`, `0-9`, `_`, not beginning with a digit, 1 to 48 bytes. |
 | `chunk_size` | 256 KiB | Bytes of a blob per row, 1 byte to 1 GiB. A blob keeps the one it was added with. |
 | `max_blob_size` | `Some(64 MiB)` | The largest blob an add takes (`Error::BlobTooLarge`); `None` takes any. |
+| `max_open` | `None` | The most connections open at once, in use or idle; past it operations wait. `None` bounds nothing, as a `*sql.DB` by default; `Some(0)` is refused. |
 
 ### Init and check
 
@@ -493,7 +498,9 @@ kind `NotFound`, not a short read.
 - `tests/sql.rs`: Go's `sqltest` cases (reads and seeks across chunk
   boundaries, `max_blob_size`, a failed add leaving no rows, concurrent adds
   sharing one blob, adds racing reclaims, staged leftovers, a reclaim after
-  the last erase and the reader that had begun, links across pools, init twice
+  the last erase and the reader that had begun, `max_open` (no more
+  connections live than the bound under eight threads, dropped waiters, and
+  connections closed after errors giving their place back), links across pools, init twice
   and at once, prefixes kept apart, a staged blob reclaimed mid-upload, check),
   plus the `ns` column of odd IDs, paging past 256 rows, pool links and a
   dropped add.

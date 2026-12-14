@@ -1,17 +1,16 @@
 //! The reader `open` answers: Go's `sqlReader`, a chunk at a time.
 
-use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io::{self, SeekFrom};
 use std::sync::Arc;
 
-use blocking::Task;
 use diesel::sql_types::{Integer, Text};
 use diesel::{OptionalExtension, RunQueryDsl, sql_query};
 use futures_io::{AsyncRead, AsyncSeek};
 
-use super::{ChunkData, Inner, SqlConnection};
+use super::{ChunkData, Inner, SqlConnection, run};
+use crate::BoxFuture;
 
 /// A seekable reader of a blob's chunk rows. It keeps only the chunk under its
 /// offset, loads a chunk on the blocking pool with a connection it gives back
@@ -25,7 +24,7 @@ pub(super) struct SqlReader {
     /// The chunk in `data`, if any.
     seq: Option<u64>,
     data: Vec<u8>,
-    pending: Option<(u64, Task<io::Result<Vec<u8>>>)>,
+    pending: Option<(u64, BoxFuture<'static, io::Result<Vec<u8>>>)>,
 }
 
 impl SqlReader {
@@ -46,18 +45,19 @@ impl SqlReader {
 /// Reads chunk `seq`, which holds `want` bytes. One that is gone, because the
 /// reference was erased and a reclaim took the bytes, is an error rather than
 /// a short read.
-fn load(inner: &Inner, blob: &str, seq: u64, want: u64) -> io::Result<Vec<u8>> {
+async fn load(inner: Arc<Inner>, blob: Arc<str>, seq: u64, want: u64) -> io::Result<Vec<u8>> {
     let at = i32::try_from(seq).map_err(|_| io::Error::other("chunk number out of range"))?;
-    let row = inner
-        .with("read chunk", |conn, inner| {
-            let row: Option<ChunkData> = on!(conn, inner, |c, q| sql_query(&q.chunk_read)
-                .bind::<Text, _>(blob)
-                .bind::<Integer, _>(at)
-                .get_result::<ChunkData>(c)
-                .optional()?);
-            Ok(row)
-        })
-        .map_err(|e| io::Error::other(format!("chunk {seq} of blob {blob}: {e}")))?;
+    let id = blob.clone();
+    let row = run(&inner, "read chunk", move |conn, inner| {
+        let row: Option<ChunkData> = on!(conn, inner, |c, q| sql_query(&q.chunk_read)
+            .bind::<Text, _>(&*id)
+            .bind::<Integer, _>(at)
+            .get_result::<ChunkData>(c)
+            .optional()?);
+        Ok(row)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("chunk {seq} of blob {blob}: {e}")))?;
     let Some(row) = row else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -95,13 +95,10 @@ impl AsyncRead for SqlReader {
             if this.pending.is_none() {
                 let (inner, blob) = (this.inner.clone(), this.blob.clone());
                 let want = this.chunk_size.min(this.size - seq * this.chunk_size);
-                this.pending = Some((
-                    seq,
-                    blocking::unblock(move || load(&inner, &blob, seq, want)),
-                ));
+                this.pending = Some((seq, Box::pin(load(inner, blob, seq, want))));
             }
             let (_, task) = this.pending.as_mut().expect("a chunk is being read");
-            let res = match Pin::new(task).poll(cx) {
+            let res = match task.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(res) => res,
             };
