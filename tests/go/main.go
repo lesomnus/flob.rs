@@ -1,8 +1,10 @@
 // Command vectors prints, as JSON, what Go flob makes of inputs whose Rust
 // answers must be the same: tests/go_vectors.rs runs it and compares. With
-// "fs" as its first argument it drives Go flob's OsStores instead (fs.go).
+// "fs" as its first argument it drives Go flob's OsStores instead (fs.go),
+// with "s3" its S3Stores (s3.go), with "sql" its SqlStores (sql.go).
 //
-// Only flob's exported API and the standard library are used. Namespace
+// Only flob's exported API and the standard library are used, and in sql.go
+// the two database drivers Go flob's own SQL tests use. Namespace
 // segments are what the OS store names its directories, read back from the
 // disk; a segment is decoded by putting it under repos/ and asking the store's
 // Namespacer which ID it names.
@@ -134,6 +136,10 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "s3" {
 		runS3(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "sql" {
+		runSql(os.Args[2:])
 		return
 	}
 	out := output{Go: runtime.Version()}

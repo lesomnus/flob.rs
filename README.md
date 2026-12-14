@@ -19,8 +19,9 @@ It tracks Go flob at commit
 `tests/go` runs Go flob at that commit and `tests/go_vectors.rs` checks that
 both make the same of digests, namespace IDs and label keys; the `fs_*` tests
 run it on the directories the file system backend writes, the `s3_*` tests
-on the bucket the S3 backend writes and on the requests it signs, and
-`tests/opfs` in a browser, on the OPFS directory both write.
+on the bucket the S3 backend writes and on the requests it signs,
+`tests/sql_go.rs` on the tables the SQL backend writes, and `tests/opfs` in a
+browser, on the OPFS directory both write.
 
 ## Backends
 
@@ -29,6 +30,7 @@ on the bucket the S3 backend writes and on the requests it signs, and
 | Memory (`MemStores`) | `mem` (default) | native, wasm32 | done |
 | File system (`FsStores`, Go's `OsStores`) | `fs` | Unix | done |
 | S3 (`S3Stores`, Go's `S3Stores`) | `s3` | native | done |
+| SQL, PostgreSQL or SQLite (`SqlStores`, Go's `SqlStores`) | `sql-postgres`, `sql-sqlite` | native | done |
 | OPFS, the browser's Origin Private File System (`OpfsStores`, Go's `OpfsStores`) | `opfs` | wasm32, in a dedicated worker | done |
 
 There is no HTTP backend and no HTTP handler.
@@ -384,6 +386,138 @@ over 2 KiB, as S3 does. What CI does not cover: virtual-hosted addressing
 (versitygw has it with `--virtual-domain`; the tests use path-style) and
 session tokens (versitygw issues them only through its IAM service).
 
+## SQL backend
+
+`SqlStores::new(SqlConfig::new(connect))` (features `sql-postgres` and
+`sql-sqlite`, off by default) keeps a pool in four tables of a PostgreSQL or
+SQLite database, the tables and values of Go flob's `SqlStores` (see its
+`sql.md`), so a database a Go process wrote is read here and the other way,
+even by both at once. It runs on [diesel](https://diesel.rs): `sql-postgres`
+speaks to PostgreSQL (diesel's `postgres`, libpq), `sql-sqlite` to SQLite
+(diesel's `sqlite`, the system `libsqlite3` unless the application enables
+`libsqlite3-sys/bundled`); with both it speaks to either. Native targets only;
+on wasm32 the features add nothing. Its stores implement `Linker`,
+`PoolLinker` and `Walker`; the pool implements `Namespacer` and `Reclaimer`.
+There is no presigner, as in Go.
+
+```text
+flob_blob   (id, digest, size, chunk_size, touched)   one row per stored blob
+flob_chunk  (blob_id, seq, data)                       its bytes, chunk_size at a time
+flob_ref    (ns, digest, blob_id, size, labels, added) one row per store's reference
+flob_meta   (k, v)                                     schema = 1
+```
+
+`blob.id` is 16 random bytes in lowercase hex, `blob.digest` NULL while the
+blob is written; `ref.ns` is `namespace_segment` of the ID, `ref.labels` the
+labels as `http.Header.Write` writes them (NULL for none, `BYTEA`/`BLOB`), and
+`added`/`touched` are Unix nanoseconds. Every statement is Go's; the column
+types are Go's (`TEXT`, `BIGINT`, `INTEGER`, `BYTEA` on PostgreSQL and `BLOB`
+on SQLite).
+
+### Connections
+
+Go takes the caller's `*sql.DB`. Here the caller hands a connector,
+`SqlConfig::connect`: a function that opens a `SqlConnection`
+(`SqlConnection::Postgres(PgConnection)` or `SqlConnection::Sqlite(SqliteConnection)`),
+and whose variant is the dialect. The pool opens connections with it when it
+needs one, keeps up to 8 it is not using and uses them again, and drops one
+the database failed on. It sets nothing on a connection: SQLite's busy timeout
+(without one, concurrent writers fail with "database is locked" rather than
+wait) and journal mode, PostgreSQL's statement timeout and `search_path`, are
+the connector's to set, as Go leaves them to whoever opened the `*sql.DB`.
+`SqlConfig::max_open` bounds the connections open at once, in use or idle, as
+`SetMaxOpenConns` does on a `*sql.DB`: past it an operation waits for one to
+come back rather than open another, a connection dropped after a database
+error frees its place, and a dropped future that was waiting takes none.
+Two pools are one database to `Linker` when their connectors are one `Arc` and
+their prefixes are equal.
+
+No connection is held while flob waits on its caller: an add reads the
+caller's bytes between statements, a reader holds none between reads, and an
+enumeration reads a page of 256 rows and gives the connection back before it
+yields them. Every statement runs on the `blocking` crate's pool, so any
+executor drives it.
+
+| `SqlConfig` field | Default | Meaning |
+| --- | --- | --- |
+| `connect` | required | Opens a connection (above). |
+| `table_prefix` | `flob_` | Before every table's name, so that pools can share a database. `a-z`, `0-9`, `_`, not beginning with a digit, 1 to 48 bytes. |
+| `chunk_size` | 256 KiB | Bytes of a blob per row, 1 byte to 1 GiB. A blob keeps the one it was added with. |
+| `max_blob_size` | `Some(64 MiB)` | The largest blob an add takes (`Error::BlobTooLarge`); `None` takes any. |
+| `max_open` | `None` | The most connections open at once, in use or idle; past it operations wait. `None` bounds nothing, as a `*sql.DB` by default; `Some(0)` is refused. |
+
+### Init and check
+
+`SqlStores::init()` makes the tables if they are not there and refuses tables
+of a layout it does not know; it may run any number of times, from any number
+of processes, Go's among them: on PostgreSQL in one transaction under the
+advisory lock Go's takes (`pg_advisory_xact_lock(hashtext('flob:' || prefix))`),
+on SQLite one statement at a time. `SqlStores::check()` only reads the catalog
+and the meta table, for a process that does not migrate: a missing table or an
+unknown layout is `Error::SqlNotInitialized`, naming every missing table or
+both layouts in Go's words; a failure of the database is another error.
+
+### Operations
+
+They are Go's, statement for statement. An add writes the bytes a chunk per
+statement under a blob row without a digest, then one short transaction gives
+it its digest, or uses the blob already there, and writes the reference; a
+failed or dropped add removes what it wrote. An erase removes the reference
+and touches the blob, and never removes bytes; `Reclaimer::reclaim(grace)`
+does, for a blob no reference names untouched for `grace`, in a transaction
+per blob that asks again that nothing references it and that its touch is the
+one listed. Every transaction on SQLite begins with `BEGIN IMMEDIATE`
+(diesel's `immediate_transaction`): it is the writer from its first statement,
+which is what Go gets by beginning each transaction with a write, without
+depending on the order of the statements. A reader reads one chunk at a time
+and keeps only it; a chunk gone under it (erased and reclaimed) is an error of
+kind `NotFound`, not a short read.
+
+### Dependencies (`sql-postgres`, `sql-sqlite`)
+
+| Crate | For |
+| --- | --- |
+| `diesel` (no default features; `postgres`, `sqlite`) | the connections and statements; `postgres` links libpq (`pq-sys`), `sqlite` libsqlite3 (`libsqlite3-sys`) |
+| `blocking` | statements off the caller's executor |
+| `getrandom` | the random blob row IDs |
+
+### Where it differs from Go's
+
+- **Connections come from a connector, not a pool** (above).
+- **`BEGIN IMMEDIATE` on SQLite** where Go begins with a write; the same lock,
+  taken by the statement that begins the transaction.
+- `max_blob_size` is an `Option`: Go's negative "no limit" is `None`, and its
+  zero "the default" is what `SqlConfig::new` fills in.
+- **A namespace whose ID is not UTF-8**, which Go can write, is not listed.
+
+### How it is tested
+
+- `tests/sql_contract.rs`: every case of `flob::testkit`, on SQLite, in chunks
+  of 5 bytes, and on PostgreSQL; and, on SQLite, that cases run one call at a
+  time open one connection.
+- `tests/sql.rs`: Go's `sqltest` cases (reads and seeks across chunk
+  boundaries, `max_blob_size`, a failed add leaving no rows, concurrent adds
+  sharing one blob, adds racing reclaims, staged leftovers, a reclaim after
+  the last erase and the reader that had begun, `max_open` (no more
+  connections live than the bound under eight threads, dropped waiters, and
+  connections closed after errors giving their place back), links across pools, init twice
+  and at once, prefixes kept apart, a staged blob reclaimed mid-upload, check),
+  plus the `ns` column of odd IDs, paging past 256 rows, pool links and a
+  dropped add.
+- `tests/sql_go.rs`: Go and the port run the same operations on two pools
+  (two SQLite files; two prefixes of one PostgreSQL database), each initialising
+  its own, and answer alike; each checks, initialises and reads the other's
+  pool as the other does (namespaces, walk, stat, open, labels, added time to
+  the nanosecond), reading in chunks of another size; the rows of the two are
+  the same but for times (row ID form, digests, sizes, chunk sizes and chunk
+  lengths, `ns` values, labels bytes, meta, column types); and each one's erase
+  is seen by the other's reclaim, within and after the grace.
+
+PostgreSQL is `FLOB_TEST_POSTGRES` (a libpq URL, e.g.
+`postgres://postgres:flob@127.0.0.1:5432/flob`); without it those cases are
+skipped, unless `FLOB_REQUIRE_POSTGRES` is set, as CI sets it. Tests share the
+database under fresh table prefixes and drop their tables.
+
 ## OPFS backend
 
 `OpfsStores::open(root)` and `OpfsStores::with_directory(handle)` (feature
@@ -551,8 +685,8 @@ node tests/opfs/run.mjs target/opfs/pkg target/opfs/go.wasm   # FLOB_OPFS_RUN=<r
 - The S3 backend's staged uploads (`Begin`, `Resume`, `PruneStages`, the
   `stages/` keys and `S3Config.Stage`, `StagePartSize`), and the CLI's YAML
   configuration with its `AWS_*` environment fallbacks.
-- The HTTP backend, handler, client and their authorization, the SQL backend,
-  and the `flob` CLI.
+- The HTTP backend, handler, client and their authorization, and the `flob`
+  CLI.
 
 ## Minimum supported Rust
 

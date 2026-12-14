@@ -32,8 +32,17 @@ jobs:
         run: cargo clippy --locked --all-features --all-targets --target wasm32-unknown-unknown -- -D warnings
 
   test:
-    name: test (native, Go vectors)
+    name: test (native, Go vectors, PostgreSQL)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: flob
+          POSTGRES_DB: flob
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v5
       - name: Install the toolchain of rust-toolchain.toml
@@ -43,10 +52,12 @@ jobs:
           go-version-file: tests/go/go.mod
           cache-dependency-path: tests/go/go.sum
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test (go_vectors runs tests/go, and fails without Go)
+      - name: cargo test (the Go tests run tests/go and fail without Go; the SQL tests fail without PostgreSQL)
         run: cargo test --locked --all-features
         env:
           FLOB_REQUIRE_GO: "1"
+          FLOB_TEST_POSTGRES: postgres://postgres:flob@127.0.0.1:5432/flob
+          FLOB_REQUIRE_POSTGRES: "1"
 
   s3:
     name: test (S3 on versitygw, beside Go)

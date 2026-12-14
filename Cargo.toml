@@ -37,6 +37,13 @@ s3 = [
 # handles, which browsers offer only there). On other targets the feature adds
 # nothing.
 opfs = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+# The SQL backend, `SqlStores` (Go's `SqlStores`), on the same tables, through
+# diesel: `sql-sqlite` speaks to SQLite, `sql-postgres` to PostgreSQL, and
+# either makes the backend; with both it speaks to either. The caller opens the
+# connections (see `SqlConfig`). Native targets only; on wasm32 the features
+# add nothing.
+sql-sqlite = ["dep:diesel", "diesel/sqlite", "dep:blocking", "dep:event-listener", "dep:getrandom"]
+sql-postgres = ["dep:diesel", "diesel/postgres", "dep:blocking", "dep:event-listener", "dep:getrandom"]
 # The contract kit, `flob::testkit`, for a backend's own tests.
 testkit = []
 
@@ -110,6 +117,29 @@ optional = true
 # `s3`: `Last-Modified`, as Go's `http.ParseTime` reads it.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.httpdate]
 version = "1"
+optional = true
+
+# `sql-sqlite`, `sql-postgres`: the SQL client, as Paydirt uses it. No default
+# features: statements are written out (`sql_query`), so neither the
+# deprecated API nor wide `table!`s are needed. The backend features above add
+# `sqlite` (libsqlite3-sys: the system library, unless the application enables
+# its `bundled`) and `postgres` (pq-sys: libpq).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.diesel]
+version = "2.3"
+optional = true
+default-features = false
+
+# `sql-sqlite`, `sql-postgres`: waiting for a connection past
+# `SqlConfig::max_open`, on any executor (already `blocking`'s, through
+# async-channel).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.event-listener]
+version = "5.4"
+optional = true
+
+# `sql-sqlite`, `sql-postgres`: the random ID of a blob row, as Go's
+# `crypto/rand` makes it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.getrandom]
+version = "0.2"
 optional = true
 
 # `opfs`: the bindings to the File System API and the promises it answers.
@@ -197,6 +227,18 @@ required-features = ["s3"]
 [[test]]
 name = "s3_service"
 required-features = ["s3", "testkit"]
+
+[[test]]
+name = "sql_contract"
+required-features = ["sql-sqlite", "sql-postgres", "testkit"]
+
+[[test]]
+name = "sql"
+required-features = ["sql-sqlite", "sql-postgres"]
+
+[[test]]
+name = "sql_go"
+required-features = ["sql-sqlite", "sql-postgres"]
 
 # The OPFS store's side of the browser tests (tests/opfs): a library the
 # harness loads in a dedicated worker. Built for wasm32 only; elsewhere it is

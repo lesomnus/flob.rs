@@ -3,6 +3,12 @@
 
 #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 pub mod s3mock;
+#[cfg(all(
+    feature = "sql-sqlite",
+    feature = "sql-postgres",
+    not(target_arch = "wasm32")
+))]
+pub mod sql;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
