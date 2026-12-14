@@ -16,7 +16,6 @@
 //! A blob's inode link count is its reference count: the pool's link plus one
 //! per entry.
 
-mod labels;
 mod reader;
 mod sys;
 mod walk;
@@ -27,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::header as labels;
 use crate::io::read;
 use crate::{
     AddMeta, Algorithm, BlobReader, BoxFuture, BoxStream, Digest, Error, Info, Labels, Linker,

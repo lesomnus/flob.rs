@@ -1,6 +1,7 @@
-//! The `labels` file: what Go flob's `writeLabels` (`http.Header.Write`) writes
+//! Labels as bytes: what Go flob's `writeLabels` (`http.Header.Write`) writes
 //! and its `readLabels` (`textproto.Reader.ReadMIMEHeader`, an end of file
-//! taken as the end of the header) reads, byte for byte.
+//! taken as the end of the header) reads, byte for byte. The file system keeps
+//! them in an entry's `labels` file, SQL in the `labels` column of a reference.
 
 use core::fmt;
 use std::collections::BTreeMap;

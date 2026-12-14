@@ -58,6 +58,16 @@ mod digest;
 mod error;
 #[cfg(all(feature = "fs", unix))]
 mod fs;
+// Labels in `http.Header.Write` form: the file system's labels files, the
+// SQL backend's labels column.
+#[cfg(any(
+    all(feature = "fs", unix),
+    all(
+        any(feature = "sql-sqlite", feature = "sql-postgres"),
+        not(target_arch = "wasm32")
+    )
+))]
+mod header;
 mod info;
 mod io;
 mod labels;
@@ -74,6 +84,11 @@ mod opfs;
 mod opfs_record;
 #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 mod s3;
+#[cfg(all(
+    any(feature = "sql-sqlite", feature = "sql-postgres"),
+    not(target_arch = "wasm32")
+))]
+mod sql;
 mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -98,6 +113,11 @@ pub use s3::{
     Clock, Credentials, CredentialsError, CredentialsFn, CredentialsProvider, S3Config,
     S3DirectAdd, S3Store, S3Stores,
 };
+#[cfg(all(
+    any(feature = "sql-sqlite", feature = "sql-postgres"),
+    not(target_arch = "wasm32")
+))]
+pub use sql::{SqlConfig, SqlConnection, SqlConnector, SqlStore, SqlStores};
 pub use store::{
     AddMeta, Linker, Meta, Namespacer, PoolLinker, PresignedUpload, Presigner, Reclaimer, Store,
     Stores, Unimplemented, UploadPresigner, Walker, as_linker, as_namespacer, as_pool_linker,

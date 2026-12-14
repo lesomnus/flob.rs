@@ -43,6 +43,15 @@ pub enum Error {
     /// another tab of the origin, in this port or in Go (Go's `ErrOpfsInUse`).
     /// Only the constructors of `OpfsStores` answer it (feature `opfs`).
     InUse,
+    /// The blob is larger than the store takes; the limit is given (Go's
+    /// `ErrBlobTooLarge`). Only the SQL backend answers it (features
+    /// `sql-sqlite`, `sql-postgres`).
+    BlobTooLarge(u64),
+    /// The SQL tables are missing or of a layout this version does not know;
+    /// the message names every missing table or both layouts (Go's
+    /// `ErrSqlNotInitialized`). Only `SqlStores::init` and `SqlStores::check`
+    /// answer it (features `sql-sqlite`, `sql-postgres`).
+    SqlNotInitialized(String),
     /// The reader given to an add, or the backend's own I/O, failed.
     Io(std::io::Error),
     /// Any other failure of a backend.
@@ -71,6 +80,8 @@ impl fmt::Display for Error {
                 "reclaim: a grace of nothing reclaims a blob an Add is still committing",
             ),
             Error::InUse => f.write_str("opfs: the directory is held by another opener"),
+            Error::BlobTooLarge(n) => write!(f, "blob too large: over {n} bytes"),
+            Error::SqlNotInitialized(what) => write!(f, "sql tables not initialized: {what}"),
             Error::Io(e) => write!(f, "read: {e}"),
             Error::Other(e) => fmt::Display::fmt(e, f),
         }
