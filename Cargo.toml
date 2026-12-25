@@ -97,12 +97,13 @@ version = "0.7"
 optional = true
 
 # `s3`: the runtime reqwest's connections run on: a caller not on one names one
-# (`S3Config::runtime`), and requests are spawned onto it.
+# (`S3Config::runtime`), and requests are spawned onto it. `sync`: a lock that
+# waits on any executor, for the one checksum probe callers share.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokio]
 version = "1"
 optional = true
 default-features = false
-features = ["rt"]
+features = ["rt", "sync"]
 
 # `s3`: a request body fed from the caller's reader as reqwest sends it.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.futures-channel]
@@ -175,7 +176,7 @@ features = [
 futures-executor = "0.3.31"
 serde_json = "1"
 # The S3 tests: a runtime for the client, and a client for presigned URLs.
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

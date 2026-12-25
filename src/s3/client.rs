@@ -5,13 +5,15 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
+use std::time::Duration;
 
 use futures_channel::mpsc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Response, StatusCode};
 
 use super::Inner;
-use super::sigv4::{EMPTY_PAYLOAD_HASH, canonical_query, uri_encode};
+use super::hex_bytes;
+use super::sigv4::{EMPTY_PAYLOAD_HASH, base64, canonical_query, set, uri_encode};
 use crate::{Error, Result, SystemTime};
 
 /// What a request carries.
@@ -38,6 +40,8 @@ pub(crate) struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Body,
     pub payload_hash: String,
+    /// How long the whole exchange may take; without one, as long as it does.
+    pub timeout: Option<Duration>,
 }
 
 impl Request {
@@ -49,6 +53,7 @@ impl Request {
             headers: Vec::new(),
             body: Body::None,
             payload_hash: EMPTY_PAYLOAD_HASH.to_owned(),
+            timeout: None,
         }
     }
 
@@ -66,6 +71,25 @@ impl Request {
         self.body = body;
         self.payload_hash = payload_hash.into();
         self
+    }
+
+    /// Gives a PutObject whose body's SHA-256 is its signed payload hash that
+    /// hash as `x-amz-checksum-sha256` too, unless it carries one (Go's
+    /// `setPutChecksum`). A bucket with Object Lock refuses a PutObject with no
+    /// checksum header. A copy has no body, and a part of a multipart upload may
+    /// carry one only if the upload was created with its algorithm.
+    fn set_put_checksum(&mut self) {
+        let has = |name: &str| self.headers.iter().any(|(n, _)| n == name);
+        if self.method != Method::PUT
+            || self.payload_hash.len() != EMPTY_PAYLOAD_HASH.len()
+            || has("x-amz-copy-source")
+            || has("x-amz-checksum-sha256")
+            || self.query.iter().any(|(n, _)| n == "uploadId")
+        {
+            return;
+        }
+        let sum = base64(&hex_bytes(&self.payload_hash));
+        set(&mut self.headers, "x-amz-checksum-sha256", &sum);
     }
 }
 
@@ -123,7 +147,8 @@ impl Inner {
 
     /// Signs and sends a request, and answers the response, whatever its
     /// status. Credentials are asked for first; their failure sends nothing.
-    pub(crate) async fn send(&self, req: Request) -> Result<Response> {
+    pub(crate) async fn send(&self, mut req: Request) -> Result<Response> {
+        req.set_put_checksum();
         let t: SystemTime = self.signer.now();
         let creds = self.signer.retrieve(t).await?;
         let (scheme, host, path) = self.target(false, &req.key);
@@ -167,6 +192,7 @@ impl Inner {
             }
         }
         *out.headers_mut() = map;
+        *out.timeout_mut() = req.timeout;
         self.exec(out).await
     }
 
@@ -174,7 +200,9 @@ impl Inner {
     /// spawned onto [`super::S3Config::runtime`] when the caller is on none.
     async fn exec(&self, req: reqwest::Request) -> Result<Response> {
         let what = format!("s3: {} {}", req.method(), req.url());
-        let fut = self.http.execute(req);
+        // Called inside the runtime: a timeout's timer is made by the call.
+        let http = self.http.clone();
+        let fut = async move { http.execute(req).await };
         let res = if tokio::runtime::Handle::try_current().is_ok() {
             fut.await
         } else if let Some(rt) = &self.runtime {

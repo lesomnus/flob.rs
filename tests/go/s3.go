@@ -14,6 +14,8 @@
 //	s3 raw <prefix>                     print every key under prefix with its metadata
 //	s3 reclaim <prefix> <grace-ms>      run Reclaim with that grace
 //	s3 presign-add <prefix> <ns> <digest> <size>
+//	s3 presign-upload <prefix> <ns> <digest> <size>
+//	s3 take-upload <prefix> <ns> <digest> <size>
 //	s3 presign-open <prefix> <ns> <digest>
 //	s3 read <prefix> <ns> <digest>      Open the blob and print its bytes in hex
 //	s3 rawput <prefix>                  PUT an empty object: {"key", "meta"} on stdin
@@ -83,12 +85,22 @@ func runS3(args []string) {
 			fail("size: %v", err)
 		}
 		s := serviceStores(args[1]).Use(unhexString(args[2])).(flob.UploadPresigner)
-		up, err := s.PresignAdd(ctx, flob.Digest(args[3]), size, time.Minute)
-		headers := map[string]string{}
-		for name := range up.Header {
-			headers[name] = up.Header.Get(name)
+		emit(uploadJSON(s.PresignAdd(ctx, flob.Digest(args[3]), size, time.Minute)))
+	case "presign-upload":
+		size, err := strconv.ParseInt(args[4], 10, 64)
+		if err != nil {
+			fail("size: %v", err)
 		}
-		emit(map[string]any{"pooled": up.Pooled, "method": up.Method, "url": up.URL, "headers": headers, "error": kind(err)})
+		s := serviceStores(args[1]).Use(unhexString(args[2])).(flob.NamespaceUploader)
+		emit(uploadJSON(s.PresignUpload(ctx, flob.Digest(args[3]), size, time.Minute)))
+	case "take-upload":
+		size, err := strconv.ParseInt(args[4], 10, 64)
+		if err != nil {
+			fail("size: %v", err)
+		}
+		s := serviceStores(args[1]).Use(unhexString(args[2])).(flob.NamespaceUploader)
+		m, err := s.TakeUpload(ctx, flob.Meta{Digest: flob.Digest(args[3]), Size: size, Labels: flob.Labels{"By": {"go"}}})
+		emit(map[string]any{"digest": string(m.Digest), "size": m.Size, "error": kind(err)})
 	case "presign-open":
 		s := serviceStores(args[1]).Use(unhexString(args[2])).(flob.Presigner)
 		u, m, err := s.PresignOpen(ctx, flob.Digest(args[3]), time.Minute)
@@ -118,6 +130,15 @@ func runS3(args []string) {
 	default:
 		fail("s3: unknown command %q", args[0])
 	}
+}
+
+// uploadJSON is a presigned upload as the Rust tests read it.
+func uploadJSON(up flob.PresignedUpload, err error) any {
+	headers := map[string]string{}
+	for name := range up.Header {
+		headers[name] = up.Header.Get(name)
+	}
+	return map[string]any{"pooled": up.Pooled, "method": up.Method, "url": up.URL, "headers": headers, "error": kind(err)}
 }
 
 // setUnexported sets the unexported field name of the struct v points to.
@@ -545,6 +566,12 @@ func (f *fake) serve(req *http.Request, body []byte) (int, http.Header, []byte) 
 		if !ok {
 			return 404, nil, nil
 		}
+		if _, ok := f.objects[key]; ok && req.Header.Get("If-None-Match") == "*" {
+			return 412, nil, nil
+		}
+		if req.Header.Get("X-Amz-Metadata-Directive") == "REPLACE" {
+			o.meta, o.contentType, o.encoding = nil, req.Header.Get("Content-Type"), req.Header.Get("Content-Encoding")
+		}
 		o.modified = vectorTime
 		f.objects[key] = o
 		return 200, nil, []byte("<CopyObjectResult><ETag>" + fakeETag(o.data) + "</ETag></CopyObjectResult>")
@@ -624,6 +651,7 @@ func sigvec(ctx context.Context, endpoint string) {
 	step := func(name string, run func() any) {
 		f.mu.Lock()
 		f.step = name
+		f.steps[name] = []recorded{}
 		f.order = append(f.order, name)
 		f.mu.Unlock()
 		v := run()
@@ -696,16 +724,46 @@ func sigvec(ctx context.Context, endpoint string) {
 		return map[string]any{"url": u, "size": m.Size, "error": kind(err)}
 	})
 	step("presign_add", func() any {
-		up, err := use("e").PresignAdd(ctx, flob.DigestFromBytes([]byte("upload me")), 9, 5*time.Minute)
-		headers := map[string]string{}
-		for name := range up.Header {
-			headers[name] = up.Header.Get(name)
-		}
-		return map[string]any{"pooled": up.Pooled, "method": up.Method, "url": up.URL, "headers": headers, "error": kind(err)}
+		return uploadJSON(use("e").PresignAdd(ctx, flob.DigestFromBytes([]byte("upload me")), 9, 5*time.Minute))
 	})
 	step("presign_add_pooled", func() any {
 		up, err := use("e").PresignAdd(ctx, flob.DigestFromBytes(hello), 5, 5*time.Minute)
 		return map[string]any{"pooled": up.Pooled, "error": kind(err)}
+	})
+	// uploaded puts what a client would through a presigned URL.
+	uploaded := func(key string, b []byte) {
+		f.mu.Lock()
+		f.objects["pre fix+/up/"+key+"/sha256/"+flob.DigestFromBytes(b).Encoded()] = fakeObject{data: b, modified: vectorTime}
+		f.mu.Unlock()
+	}
+	mine := []byte("upload mine")
+	step("presign_upload", func() any {
+		return uploadJSON(use("up").PresignUpload(ctx, flob.DigestFromBytes(mine), int64(len(mine)), 5*time.Minute))
+	})
+	step("presign_upload_pooled", func() any {
+		return uploadJSON(use("up").PresignUpload(ctx, flob.DigestFromBytes(hello), 5, 5*time.Minute))
+	})
+	step("presign_upload_too_large", func() any {
+		return uploadJSON(use("up").PresignUpload(ctx, flob.DigestFromBytes(mine), 5<<30+1, 5*time.Minute))
+	})
+	step("take_upload_absent", func() any {
+		return meta(use("up").TakeUpload(ctx, flob.Meta{Digest: flob.DigestFromBytes(hello)}))
+	})
+	step("take_upload", func() any {
+		uploaded("up", mine)
+		return meta(use("up").TakeUpload(ctx, flob.Meta{Digest: flob.DigestFromBytes(mine), Size: int64(len(mine)), Labels: flob.Labels{"Taken": {"yes"}}}))
+	})
+	step("take_upload_pooled", func() any {
+		uploaded("up", hello)
+		return meta(use("up").TakeUpload(ctx, flob.Meta{Digest: flob.DigestFromBytes(hello)}))
+	})
+	step("take_upload_duplicate", func() any {
+		uploaded("up", hello)
+		return meta(use("up").TakeUpload(ctx, flob.Meta{Digest: flob.DigestFromBytes(hello)}))
+	})
+	step("drop_uploads", func() any {
+		uploaded("up", []byte("dropped"))
+		return errOf(use("up").DropUploads(ctx))
 	})
 	step("walk", func() any {
 		var ds []string
@@ -732,10 +790,12 @@ func sigvec(ctx context.Context, endpoint string) {
 	})
 	step("reclaim", func() any {
 		// The erased sha512 blob, as though written two hours ago: the
-		// sweep puts it aside (a copy and a delete).
+		// sweep puts it aside (a copy and a delete), and deletes an upload as
+		// old that was not taken.
+		uploaded("up", []byte("never taken"))
 		f.mu.Lock()
 		for k, o := range f.objects {
-			if strings.Contains(k, "blob/sha512/") {
+			if strings.Contains(k, "blob/sha512/") || strings.Contains(k, "/up/") {
 				o.modified = vectorTime.Add(-2 * time.Hour)
 				f.objects[k] = o
 			}

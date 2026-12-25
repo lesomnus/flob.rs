@@ -20,11 +20,12 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use common::s3mock::{BUCKET, Logged, MockS3, block_on, collect, read_all};
+use common::s3mock::{BUCKET, Logged, MockS3, Object, block_on, collect, read_all};
 use common::{go_helper, go_json, hex};
 use flob::{
-    AddMeta, Algorithm, Credentials, Digest, Error, Labels, Linker, Namespacer, PoolLinker,
-    Presigner, Reclaimer, S3Config, S3Stores, Store, UploadPresigner, Walker,
+    AddMeta, Algorithm, Credentials, Digest, Error, Labels, Linker, NamespaceUploader, Namespacer,
+    PoolLinker, PresignedUpload, Presigner, Reclaimer, S3Config, S3Stores, Store, UploadPresigner,
+    Walker,
 };
 use serde_json::{Value, json};
 
@@ -39,7 +40,8 @@ fn kind(e: &Error) -> String {
         Error::AlreadyExists(_) => "already_exists".into(),
         Error::DigestMismatch => "digest_mismatch".into(),
         Error::IncompatibleStore => "incompatible".into(),
-        Error::PresignUnavailable => "presign_unavailable".into(),
+        Error::PresignUnavailable(_) => "presign_unavailable".into(),
+        Error::BlobTooLarge(_) => "blob_too_large".into(),
         e => format!("other: {e}"),
     }
 }
@@ -49,6 +51,21 @@ fn meta(r: flob::Result<flob::Meta>) -> Value {
         Ok(m) => json!({"digest": m.digest.as_str(), "size": m.size, "error": ""}),
         Err(e) => json!({"error": kind(&e)}),
     }
+}
+
+fn upload(r: flob::Result<PresignedUpload>) -> Value {
+    let (up, error) = match r {
+        Ok(up) => (up, String::new()),
+        Err(e) => (PresignedUpload::default(), kind(&e)),
+    };
+    let headers = up.headers.iter().map(|(k, v)| (k.clone(), json!(v)));
+    json!({
+        "pooled": up.pooled,
+        "method": up.method,
+        "url": up.url,
+        "headers": Value::Object(headers.collect()),
+        "error": error,
+    })
 }
 
 fn err_of(r: flob::Result<()>) -> Value {
@@ -291,19 +308,7 @@ fn requests_are_signed_as_go_signs_them() {
         9,
         Duration::from_secs(5 * 60),
     ));
-    step(
-        "presign_add",
-        match r {
-            Ok(up) => json!({
-                "pooled": up.pooled,
-                "method": up.method,
-                "url": up.url,
-                "headers": Value::Object(up.headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect()),
-                "error": "",
-            }),
-            Err(e) => json!({"error": kind(&e)}),
-        },
-    );
+    step("presign_add", upload(r));
     let r = block_on(s("e").presign_add(&d_hello, 5, Duration::from_secs(5 * 60)));
     step(
         "presign_add_pooled",
@@ -312,6 +317,47 @@ fn requests_are_signed_as_go_signs_them() {
             Err(e) => json!({"pooled": false, "error": kind(&e)}),
         },
     );
+    // What a client would put through a presigned URL.
+    let uploaded = |data: &[u8]| {
+        mock.put(
+            &format!(
+                "pre fix+/up/up/sha256/{}",
+                Digest::from_bytes(data).encoded()
+            ),
+            Object {
+                data: data.to_vec(),
+                modified: vector_time(),
+                meta: Default::default(),
+                content_type: String::new(),
+                content_encoding: String::new(),
+                checksum: String::new(),
+            },
+        );
+    };
+    let up = s("up");
+    let ttl = Duration::from_secs(5 * 60);
+    let mine = b"upload mine";
+    let (d_mine, n) = (Digest::from_bytes(mine), mine.len() as u64);
+    let r = block_on(up.presign_upload(&d_mine, n, ttl));
+    step("presign_upload", upload(r));
+    let r = block_on(up.presign_upload(&d_hello, 5, ttl));
+    step("presign_upload_pooled", upload(r));
+    let r = block_on(up.presign_upload(&d_mine, (5 << 30) + 1, ttl));
+    step("presign_upload_too_large", upload(r));
+    let r = block_on(up.take_upload(&d_hello, None, Labels::new()));
+    step("take_upload_absent", meta(r));
+    uploaded(mine);
+    let r = block_on(up.take_upload(&d_mine, Some(n), labels(&[("Taken", &["yes"])])));
+    step("take_upload", meta(r));
+    uploaded(hello);
+    let r = block_on(up.take_upload(&d_hello, None, Labels::new()));
+    step("take_upload_pooled", meta(r));
+    uploaded(hello);
+    let r = block_on(up.take_upload(&d_hello, None, Labels::new()));
+    step("take_upload_duplicate", meta(r));
+    uploaded(b"dropped");
+    let r = block_on(up.drop_uploads());
+    step("drop_uploads", err_of(r));
     let a = s("a");
     let mut walk = a.walk();
     let infos = block_on(collect(&mut walk));
@@ -337,6 +383,15 @@ fn requests_are_signed_as_go_signs_them() {
     // The erased sha512 blob, as though written two hours ago.
     mock.age(
         &format!("pre fix+/blob/sha512/{}", d512.encoded()),
+        Duration::from_secs(2 * 3600),
+    );
+    // And an upload that was not taken, as old.
+    uploaded(b"never taken");
+    mock.age(
+        &format!(
+            "pre fix+/up/up/sha256/{}",
+            Digest::from_bytes(b"never taken").encoded()
+        ),
         Duration::from_secs(2 * 3600),
     );
     let r = block_on(stores.reclaim(Duration::from_secs(3600)));

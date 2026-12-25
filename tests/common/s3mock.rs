@@ -15,6 +15,8 @@
 //! - `If-None-Match: *` and `If-Match` on PUT, GET, HEAD and DELETE;
 //! - a body sent without `Content-Length` (411).
 //!
+//! It serves back a stored checksum on `x-amz-checksum-mode: ENABLED`.
+//!
 //! It serves ListObjectsV2 with pagination (`max-keys`, continuation tokens,
 //! delimiters, URL encoding), CopyObject, and UploadPartCopy multipart copies.
 //! Every request is logged; a hook may answer one in its stead or hold it.
@@ -41,6 +43,9 @@ pub struct Object {
     pub meta: BTreeMap<String, String>,
     pub content_type: String,
     pub content_encoding: String,
+    /// The `x-amz-checksum-sha256` of the PUT, served back on
+    /// `x-amz-checksum-mode: ENABLED`.
+    pub checksum: String,
 }
 
 /// A request as it arrived.
@@ -142,6 +147,9 @@ pub struct State {
     /// The mock's clock; `None` is the system's.
     pub now: Mutex<Option<SystemTime>>,
     pub ignore_checksum: AtomicBool,
+    /// A copy overwrites its destination despite `If-None-Match: *`, as MinIO's
+    /// does; AWS S3 and versitygw answer 412.
+    pub copy_ignores_if_none_match: AtomicBool,
     pub objects: Mutex<BTreeMap<String, Object>>,
     uploads: Mutex<HashMap<String, BTreeMap<u32, Vec<u8>>>>,
     next_upload: AtomicUsize,
@@ -608,12 +616,7 @@ fn put(s: &State, req: &Req) -> Resp {
             return Resp::error(400, "BadDigest");
         }
     }
-    let meta = req
-        .headers
-        .iter()
-        .filter(|(n, _)| n.starts_with("x-amz-meta-"))
-        .map(|(n, v)| (n.clone(), v.clone()))
-        .collect();
+    let meta = meta_of(req);
     let mut objects = s.objects.lock().unwrap();
     if req.header("if-none-match") == Some("*") && objects.contains_key(&req.key) {
         return Resp::error(412, "PreconditionFailed");
@@ -632,6 +635,11 @@ fn put(s: &State, req: &Req) -> Resp {
             meta,
             content_type: req.header("content-type").unwrap_or("").to_owned(),
             content_encoding: req.header("content-encoding").unwrap_or("").to_owned(),
+            checksum: if s.ignore_checksum.load(Ordering::Relaxed) {
+                String::new()
+            } else {
+                req.header("x-amz-checksum-sha256").unwrap_or("").to_owned()
+            },
         },
     );
     Resp {
@@ -639,6 +647,14 @@ fn put(s: &State, req: &Req) -> Resp {
         headers: vec![("etag".into(), etag(&req.body))],
         ..Resp::default()
     }
+}
+
+fn meta_of(req: &Req) -> BTreeMap<String, String> {
+    req.headers
+        .iter()
+        .filter(|(n, _)| n.starts_with("x-amz-meta-"))
+        .cloned()
+        .collect()
 }
 
 fn copy_source(req: &Req) -> Option<String> {
@@ -651,9 +667,21 @@ fn copy(s: &State, req: &Req) -> Resp {
         return Resp::error(400, "InvalidArgument");
     };
     let mut objects = s.objects.lock().unwrap();
-    let Some(o) = objects.get(&src).cloned() else {
+    let Some(mut o) = objects.get(&src).cloned() else {
         return Resp::error(404, "NoSuchKey");
     };
+    if req.header("if-none-match") == Some("*")
+        && objects.contains_key(&req.key)
+        && !s.copy_ignores_if_none_match.load(Ordering::Relaxed)
+    {
+        return Resp::error(412, "PreconditionFailed");
+    }
+    // The source's metadata, or with REPLACE the request's.
+    if req.header("x-amz-metadata-directive") == Some("REPLACE") {
+        o.meta = meta_of(req);
+        o.content_type = req.header("content-type").unwrap_or("").to_owned();
+        o.content_encoding = req.header("content-encoding").unwrap_or("").to_owned();
+    }
     let e = etag(&o.data);
     objects.insert(
         req.key.clone(),
@@ -690,6 +718,9 @@ fn get(s: &State, req: &Req) -> Resp {
     ));
     if !o.content_encoding.is_empty() {
         headers.push(("content-encoding".into(), o.content_encoding.clone()));
+    }
+    if !o.checksum.is_empty() && req.header("x-amz-checksum-mode") == Some("ENABLED") {
+        headers.push(("x-amz-checksum-sha256".into(), o.checksum.clone()));
     }
     headers.push(("last-modified".into(), http_date(o.modified)));
     headers.push(("accept-ranges".into(), "bytes".into()));
@@ -867,6 +898,7 @@ fn multipart(s: &State, req: &Req) -> Resp {
                     meta: BTreeMap::new(),
                     content_type: String::new(),
                     content_encoding: String::new(),
+                    checksum: String::new(),
                 },
             );
             Resp::xml(format!(
