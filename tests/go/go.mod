@@ -4,7 +4,7 @@ go 1.26.1
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/lesomnus/flob v0.0.0-20261212203925-69abd1e40043
+	github.com/lesomnus/flob v0.0.0-20261223155642-461385e34c39
 	github.com/ncruces/go-sqlite3 v0.35.3
 	github.com/opencontainers/go-digest v1.0.0
 )

@@ -15,7 +15,7 @@ Rust server can serve the same stored data a Go server wrote, so:
   is Go's `flobtest`, ported case by case, and every backend here passes it.
 
 It tracks Go flob at commit
-[`69abd1e`](https://github.com/lesomnus/flob/commit/69abd1e40043fd50d479df1a97c9c428eb64ea3d).
+[`461385e`](https://github.com/lesomnus/flob/commit/461385e34c39c0f62b1d284b95d0c18a25750e65).
 `tests/go` runs Go flob at that commit and `tests/go_vectors.rs` checks that
 both make the same of digests, namespace IDs and label keys; the `fs_*` tests
 run it on the directories the file system backend writes, the `s3_*` tests
@@ -72,8 +72,9 @@ async fn example() -> Result<(), Error> {
   (streaming, hashing as it reads, verifying a digest given), stats, opens
   (a seekable reader and an `Info` whose labels load lazily), labels and erases.
 - Optional capabilities, found through decorators with `as_linker`,
-  `as_pool_linker`, `as_presigner`, `as_upload_presigner`, `as_walker`,
-  `as_namespacer` and `as_reclaimer`, as Go's `As…` functions follow `Unwrap`.
+  `as_pool_linker`, `as_presigner`, `as_upload_presigner`,
+  `as_namespace_uploader`, `as_walker`, `as_namespacer`, `as_reclaimer` and
+  `as_presign_checker`, as Go's `As…` functions follow `Unwrap`.
 - `Error` has a variant per Go sentinel (`NotExist`, `AlreadyExists`,
   `DigestMismatch`, `IncompatibleStore`, `PresignUnavailable`, …).
 - Every operation returns a boxed future: `Send` on native targets, not on
@@ -194,14 +195,15 @@ one bucket of AWS S3 or an S3-compatible service (versitygw, MinIO) on the layou
 `S3Stores`, with the same requests in the same order, signed the same way, so a
 Go server and a Rust server can serve one bucket. It builds on native targets;
 on wasm32 the feature adds nothing. Its stores implement `Linker`,
-`PoolLinker`, `Presigner`, `UploadPresigner` and `Walker`; the pool implements
-`Namespacer` and `Reclaimer`. Go's [s3.md](https://github.com/lesomnus/flob/blob/69abd1e40043fd50d479df1a97c9c428eb64ea3d/s3.md)
+`PoolLinker`, `Presigner`, `UploadPresigner`, `NamespaceUploader` and `Walker`;
+the pool implements `Namespacer`, `Reclaimer` and `PresignChecker`. Go's [s3.md](https://github.com/lesomnus/flob/blob/461385e34c39c0f62b1d284b95d0c18a25750e65/s3.md)
 describes the design; what follows is what the port does.
 
 ```text
 <prefix>blob/<algo>/<hex>             the one shared copy of each blob
 <prefix>refs/<segment>/<algo>/<hex>   one namespace's reference: an empty object,
                                       labels and size in x-amz-meta-*
+<prefix>up/<segment>/<algo>/<hex>     a client's upload for one namespace, until it is taken
 <prefix>trash/<algo>/<hex>            a blob a reclaim has put aside
 <prefix>probe/checksum                the checksum probe's object, for a moment
 ```
@@ -228,6 +230,32 @@ with `expires`, signing is refused once it has passed (`s3: credentials:
 expired at <time>`) and presigned URLs are cut short so they do not outlive it.
 `S3Stores::s3_store(id)` answers a store as its own type, `S3Store`.
 
+### Uploads straight to the bucket
+
+A client can send a blob's bytes to the bucket without their passing through the
+server, in two ways. Both sign a `PUT` over the blob's SHA-256, length and
+content type, so the service refuses any other body.
+
+- **For one namespace** (`NamespaceUploader`): `presign_upload` signs a `PUT` of
+  `up/<segment>/…`, a key of that namespace's own, and `take_upload` moves what
+  arrived into `blob/` and writes the reference. A namespace that knows only a
+  digest gets nothing for it, and is answered the same whoever has the blob.
+  `drop_uploads` removes what was not taken; so does an erase of the digest, and
+  a reclaim once it is older than the grace.
+- **For the pool** (`UploadPresigner`, then `PoolLinker`): `presign_add` signs a
+  `PUT` of `blob/…`, or answers that the pool has it, and `link_pool` references
+  it. It is one copy fewer, but a namespace gains a blob by knowing its digest:
+  the host decides who may claim one.
+
+URLs are issued only where the service was shown to check the checksum (the
+probe, or `S3DirectAdd::Always`). `check_presign` on the pool asks before anybody
+needs an upload: `Error::PresignUnavailable(cause)` when the service refuses the
+probe or does not check, and another error when it did not answer. A refusal is
+kept for a minute, except from `check_presign`, which asks anew. The credentials
+need `GetObject`, `PutObject` and `DeleteObject` on `up/`, and `PutObject` on
+`probe/`. An upload is one `PUT`: over 5 GiB is `Error::BlobTooLarge`. A client in
+a browser needs the bucket's CORS rules to allow the `PUT` and its headers.
+
 ### Requests
 
 The order is Go's, request for request, and `tests/s3_sigv4.rs` holds it to
@@ -237,20 +265,26 @@ Go's byte for byte.
 | --- | --- |
 | add, no digest | spool while hashing → `HEAD refs/…` (duplicate?) → `HEAD blob/…` → `PUT blob/…` if missing → `PUT refs/…` |
 | add, a digest the pool holds | `HEAD refs/…` → `HEAD blob/…` → read the reader to verify it → `PUT refs/…` |
-| add, a sha256 digest and a size above 0 | `HEAD refs/…` → `HEAD blob/…` → the probe, once per pool → `PUT blob/…` streamed (`UNSIGNED-PAYLOAD`, `x-amz-checksum-sha256`) → `PUT refs/…` |
+| add, a sha256 digest and a size above 0 | `HEAD refs/…` → `HEAD blob/…` → the probe, until it passes → `PUT blob/…` streamed (`UNSIGNED-PAYLOAD`, `x-amz-checksum-sha256`) → `PUT refs/…` |
 | add, any other digest | `HEAD refs/…` → `HEAD blob/…` → spool while hashing → `HEAD blob/…` → `PUT blob/…` if missing → `PUT refs/…` |
 | the probe | `PUT probe/checksum` with a wrong checksum (must be 400) → the same with the right one (must be stored) → `DELETE probe/checksum` |
 | stat | `HEAD refs/…` |
 | open | `HEAD refs/…` → `HEAD blob/…`, or `HEAD trash/…` when it is put aside → on reading, ranged `GET`s with `If-Match` and `Accept-Encoding: identity` |
 | label | `HEAD refs/…` → `PUT refs/…` |
-| erase | `DELETE refs/…` |
+| erase | `DELETE up/<segment>/…` (an upload not taken) → `DELETE refs/…` |
 | link | `HEAD refs/<source>/…` → `PUT refs/…` with `If-None-Match: *` |
 | link_pool | `HEAD refs/…` → `HEAD blob/…` (never `trash/`) → `PUT refs/…` with `If-None-Match: *` |
 | presign_open | `HEAD refs/…` → `HEAD blob/…` or `trash/…` → a presigned `GET` |
-| presign_add | (not sha256, or over 5 GiB: refused) → the probe, once → `HEAD refs/…` → `HEAD blob/…` (pooled?) → a presigned `PUT` signing `content-length`, `content-type`, `host`, `if-none-match` and `x-amz-checksum-sha256` |
+| presign_add | (not sha256, or over 5 GiB: refused) → the probe, until it passes → `HEAD refs/…` → `HEAD blob/…` (pooled?) → a presigned `PUT` signing `content-length`, `content-type`, `host`, `if-none-match` and `x-amz-checksum-sha256` |
+| presign_upload | (as presign_add) → `HEAD refs/…` → a presigned `PUT` of `up/<segment>/…` signing the same less `if-none-match` |
+| take_upload | `HEAD up/<segment>/…` with `x-amz-checksum-mode: ENABLED` → `HEAD blob/…` → `CopyObject` to `blob/…` if missing, replacing the metadata, with `If-None-Match: *` → `PUT refs/…` with `If-None-Match: *` → `DELETE up/<segment>/…` |
+| drop_uploads | `ListObjectsV2` of `up/<segment>/` → `DELETE` of each |
 | walk | `ListObjectsV2` of `refs/<segment>/`, pages of 1000; one `HEAD refs/…` per entry on its first size or labels |
 | namespaces | `ListObjectsV2` of `refs/` with the delimiter `/` |
-| reclaim | list `refs/`, then `trash/` (old: put back if referenced, else delete), then `blob/` (old and unreferenced: `CopyObject` to `trash/`, then `DELETE`) |
+| reclaim | list `refs/`, then `trash/` (old: put back if referenced, else delete), then `blob/` (old and unreferenced: `CopyObject` to `trash/`, then `DELETE`), then `up/` (old: `DELETE`, not counted) |
+
+Every `PUT` of an object carries `x-amz-checksum-sha256`, which a bucket with
+Object Lock requires.
 
 s3.md's table is shorter than this. Where they differ, this table is what Go
 does (its code, checked by the vectors): an add without a digest spools before
@@ -280,7 +314,7 @@ system backend's does.
 | --- | --- |
 | `reqwest` (no default features; `rustls-no-provider`, `stream`) | HTTP/1.1 with bodies streamed both ways; no automatic content decoding, no HTTP/2, no cookies; redirects and retries off |
 | `rustls` (`ring`, `std`, `tls12`) and `rustls-platform-verifier` | TLS for an HTTPS endpoint, on ring (no C build system beyond a compiler), with the platform's certificate verifier |
-| `tokio` (`rt`) | the runtime reqwest needs, and `S3Config::runtime` |
+| `tokio` (`rt`, `sync`) | the runtime reqwest needs, and `S3Config::runtime`; the lock callers wait on while one asks the probe |
 | `futures-channel` | a request body fed from the caller's reader as it is sent |
 | `bytes` | the chunks a response arrives in |
 | `httpdate` | `Last-Modified` |
@@ -307,6 +341,10 @@ both ways and reads it whole and in ranges with the peak resident set under
 - **A size that is missing or does not parse** reads as 0 in both; a negative
   one reads as 0 here, since sizes are `u64`. A label value that is not UTF-8
   fails to load.
+- **The probe is asked by one of the callers that wait for it**, not in the
+  background: when that one is dropped, the next asks anew.
+- **`take_upload` takes its size as an `Option`**: `None` is Go's zero, any size,
+  and `Some(0)` is checked, as in `link_pool`.
 - **The client is built here**, so there is no `S3Config.Client`. Go's is
   `http.DefaultClient` unless one is given: it follows redirects, speaks HTTP/2
   over TLS and asks for gzip where it sets no `Accept-Encoding` itself. The
@@ -334,6 +372,7 @@ both ways and reads it whole and in ranges with the peak resident set under
   `If-None-Match: *` and `If-Match`; it pages listings, copies objects and
   copies parts; a hook may answer a request or hold it.
 - `tests/s3.rs`: Go's `s3_test.go`, `s3_presign_add_test.go`,
+  `s3_namespace_upload_test.go`, `s3_check_presign_test.go`,
   `s3_credentials_test.go` and the S3 cases of `reclaim_test.go`, ported: the
   race of an erase with an add, and of a reclaim with an add (its reference
   `PUT` held until the sweep has put the blob aside), the direct add's table,
@@ -351,10 +390,12 @@ both ways and reads it whole and in ranges with the peak resident set under
   changes the other's; erasures by one and reclaims by the other with a short
   grace, a reference written while its blob is aside; presigned uploads of each
   refused as lesomnus/flob#61 found MinIO refuse them, linked and read by the
-  other, presigned downloads of each read by plain `GET`s.
+  other, presigned downloads of each read by plain `GET`s; an upload for one namespace
+  through either's URL taken by the other.
 - `tests/s3_service.rs` (with `FLOB_TEST_S3`): the contract on the service
   (`pool_link` whole, or up to its non-ASCII label where the service answers
-  it RFC 2047-encoded, above), credentials that run out, and a 256 MiB blob
+  it RFC 2047-encoded, above), an upload for one namespace and what the service
+  refuses of it, credentials that run out, and a 256 MiB blob
   streamed, spooled and read with its peak memory reported.
 
 #### The service tests
@@ -374,7 +415,8 @@ cargo test --all-features --test s3_service --test s3_go
 tests/versitygw.sh stop /tmp/flob-s3
 ```
 
-Any service that passes them will do; they were run on MinIO
+Any service that passes them will do; before `namespace_upload` and
+`namespace_uploads_across`, which have run on versitygw only, they were run on MinIO
 `RELEASE.2025-10-15T17-29-55Z` (built from source), versitygw 1.12.0, Silo
 (MinIO's fork) `RELEASE.2026-12-07T07-00-00Z` and RustFS 1.0.7, which pass;
 SeaweedFS 4.57 fails `namespaces` (an emptied prefix stays listed as a common
@@ -524,7 +566,7 @@ database under fresh table prefixes and drop their tables.
 `opfs`, off by default) keep a pool in a directory of the browser's Origin
 Private File System, on the layout of Go's `OpfsStores`, so Go compiled to
 js/wasm and Rust compiled to wasm32 serve one directory -- one at a time. Go's
-[opfs.md](https://github.com/lesomnus/flob/blob/69abd1e40043fd50d479df1a97c9c428eb64ea3d/opfs.md)
+[opfs.md](https://github.com/lesomnus/flob/blob/461385e34c39c0f62b1d284b95d0c18a25750e65/opfs.md)
 is the layout's specification; what follows is what the port does. It builds
 on wasm32 only; on other targets the feature adds nothing. Its stores implement
 `Linker`, `PoolLinker` and `Walker`; the pool implements `Namespacer` and

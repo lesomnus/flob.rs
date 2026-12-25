@@ -20,8 +20,8 @@ use std::time::Duration;
 use common::s3mock::{block_on, collect, fresh_prefix, http, read_all, service_config, skip};
 use common::{go_helper, go_json, hex, unhex};
 use flob::{
-    AddMeta, Algorithm, Digest, Error, Labels, Linker, Namespacer, PoolLinker, Presigner,
-    Reclaimer, S3Stores, Store, UploadPresigner, Walker,
+    AddMeta, Algorithm, Digest, Error, Labels, Linker, NamespaceUploader, Namespacer, PoolLinker,
+    Presigner, Reclaimer, S3Stores, Store, UploadPresigner, Walker,
 };
 use serde_json::{Value, json};
 
@@ -207,7 +207,8 @@ fn kind(e: &Error) -> String {
         Error::AlreadyExists(_) => "already_exists".into(),
         Error::DigestMismatch => "digest_mismatch".into(),
         Error::IncompatibleStore => "incompatible".into(),
-        Error::PresignUnavailable => "presign_unavailable".into(),
+        Error::PresignUnavailable(_) => "presign_unavailable".into(),
+        Error::BlobTooLarge(_) => "blob_too_large".into(),
         e => format!("other: {e}"),
     }
 }
@@ -887,4 +888,64 @@ fn presigned_urls_across() {
         "",
     );
     assert_eq!(r["pooled"], true, "{r}");
+}
+
+/// An upload for one namespace is at the same key for both: what the port's
+/// URL put, Go takes, and the other way; neither takes it for another.
+#[test]
+fn namespace_uploads_across() {
+    let Some((go, prefix)) = setup("namespace-upload") else {
+        return;
+    };
+    let s = stores(&prefix);
+    let ttl = Duration::from_secs(300);
+    for (i, id) in NS.iter().enumerate() {
+        let mine = s.s3_store(id);
+        let content = format!("uploaded for namespace {i} through the port's URL").into_bytes();
+        let d = Digest::from_bytes(&content);
+        let n = content.len();
+        let go_take = |ns: &str| {
+            let n = n.to_string();
+            let args = ["s3", "take-upload", &prefix, ns, d.as_str(), &n];
+            go_json(go, &args, "")["error"].as_str().unwrap().to_owned()
+        };
+        let up = block_on(mine.presign_upload(&d, n as u64, ttl)).unwrap();
+        assert_eq!(send(&up.url, &up.headers, &content).0, 200, "{id:?}");
+        assert_eq!(go_take(&hex(b"another")), "not_exist", "{id:?}");
+        assert_eq!(go_take(&ns(i)), "", "{id:?}");
+        let got = block_on(common::s3mock::read_blob(&mine, &d)).unwrap();
+        assert_eq!(got, content, "{id:?}");
+
+        let content = format!("uploaded for namespace {i} through Go's URL").into_bytes();
+        let d = Digest::from_bytes(&content);
+        let n = content.len();
+        let args = ["s3", "presign-upload", &prefix, &ns(i), d.as_str()];
+        let r = go_json(go, &[&args[..], &[&n.to_string()]].concat(), "");
+        assert_eq!(r["error"], "", "{r}");
+        let headers: Headers = r["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(
+            send(r["url"].as_str().unwrap(), &headers, &content).0,
+            200,
+            "{id:?}"
+        );
+        let r = block_on(s.s3_store("another").take_upload(&d, None, Labels::new()));
+        assert!(matches!(r, Err(Error::NotExist)), "{id:?}: {r:?}");
+        block_on(mine.take_upload(&d, Some(n as u64), Labels::new())).unwrap();
+        let r = go_json(go, &["s3", "read", &prefix, &ns(i), d.as_str()], "");
+        assert_eq!(r["hex"], hex(&content), "{id:?}");
+    }
+    // Both left the same: a blob and a reference for each, and no upload.
+    let keys = keys(go, &prefix);
+    let count = |p: &str| keys.iter().filter(|k| k.starts_with(p)).count();
+    let n = 2 * NS.len();
+    assert_eq!(
+        (count("blob/"), count("refs/"), count("up/")),
+        (n, n, 0),
+        "{keys:?}"
+    );
 }

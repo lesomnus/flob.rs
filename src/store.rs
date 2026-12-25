@@ -61,6 +61,12 @@ pub trait Stores: Any + MaybeSend + MaybeSync {
     fn reclaimer(&self) -> Option<&dyn Reclaimer> {
         None
     }
+
+    /// This pool's [`PresignChecker`], if it has one. Use
+    /// [`as_presign_checker`], which follows decorators.
+    fn presign_checker(&self) -> Option<&dyn PresignChecker> {
+        None
+    }
 }
 
 /// One namespace of a pool: the blobs it references, with its own labels for
@@ -131,6 +137,11 @@ pub trait Store: Any + MaybeSend + MaybeSync {
 
     /// This store's [`UploadPresigner`]. Use [`as_upload_presigner`].
     fn upload_presigner(&self) -> Option<&dyn UploadPresigner> {
+        None
+    }
+
+    /// This store's [`NamespaceUploader`]. Use [`as_namespace_uploader`].
+    fn namespace_uploader(&self) -> Option<&dyn NamespaceUploader> {
         None
     }
 
@@ -218,9 +229,11 @@ pub trait UploadPresigner: MaybeSend + MaybeSync {
     /// [`PresignedUpload::pooled`] with no URL. When this store already
     /// references it, [`crate::Error::AlreadyExists`]. When the store cannot
     /// issue an upload the service will check -- the service was not shown to
-    /// check checksums, the digest is not sha256, the size is over one
-    /// upload's limit -- [`crate::Error::PresignUnavailable`], and the caller
-    /// adds the blob through [`Store::add`] instead.
+    /// check checksums, or the digest is not sha256 --
+    /// [`crate::Error::PresignUnavailable`] with the cause, and the caller may
+    /// add the blob through [`Store::add`] instead. A size over the limit of one
+    /// upload is [`crate::Error::BlobTooLarge`]. Any other error is a request
+    /// that failed.
     fn presign_add<'a>(
         &'a self,
         digest: &'a Digest,
@@ -229,7 +242,89 @@ pub trait UploadPresigner: MaybeSend + MaybeSync {
     ) -> BoxFuture<'a, Result<PresignedUpload>>;
 }
 
-/// The answer of [`UploadPresigner::presign_add`] (Go's `PresignedUpload`).
+/// Has a client upload a blob's bytes straight to the backing service, as
+/// [`UploadPresigner`] does, but to a place that is this store's own rather
+/// than to the pool; the store takes the upload in from there. It is the direct
+/// upload for a host that must not let a store gain a blob by knowing its
+/// digest, as [`PoolLinker`] lets it (Go's `NamespaceUploader`).
+///
+/// What a caller of this store can get from it:
+///
+/// - With the bytes: a URL that puts them, and only them, in this store's
+///   upload place, and then the blob, deduplicated with the pool's copy as
+///   [`Store::add`] deduplicates it.
+/// - With only a digest: a URL it cannot use without the bytes, and from
+///   [`NamespaceUploader::take_upload`] [`crate::Error::NotExist`]. Whether the
+///   pool or another store holds the blob changes neither answer, nor the
+///   requests made to reach it, and nothing answers as
+///   [`PresignedUpload::pooled`] does.
+/// - With a URL issued to another store: that store's upload place, which only
+///   that store takes from. With an expired one: nothing.
+///
+/// Once the bytes are uploaded, taking them shows, as an add does, the timing
+/// of a pool that already had them, to a caller that had them too.
+pub trait NamespaceUploader: MaybeSend + MaybeSync {
+    /// How a client puts the blob `digest`, `size` bytes long, in this store's
+    /// upload place, valid for about `ttl`. `digest` must be sha256. Uploading
+    /// the same bytes again is harmless, and so is uploading them after another
+    /// store did.
+    ///
+    /// When this store already references the digest,
+    /// [`crate::Error::AlreadyExists`]. When only the pool or another store
+    /// holds it, a URL all the same: the caller has to send the bytes.
+    /// [`crate::Error::PresignUnavailable`] and [`crate::Error::BlobTooLarge`]
+    /// where [`UploadPresigner::presign_add`] answers them.
+    fn presign_upload<'a>(
+        &'a self,
+        digest: &'a Digest,
+        size: u64,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<PresignedUpload>>;
+
+    /// Makes this store's upload of `digest` a blob of the store, with
+    /// `labels`: the pool gains the blob if it lacks it, the store its
+    /// reference, and the upload goes. Answers the complete [`Meta`], its size
+    /// the upload's.
+    ///
+    /// Without an upload of this store's, [`crate::Error::NotExist`], whatever
+    /// the pool or other stores hold, and also when this store already
+    /// references the digest. With one, a store that already references it is
+    /// [`crate::Error::AlreadyExists`], its labels unchanged, and the upload
+    /// goes. [`crate::Error::DigestMismatch`] when `size` is given and is not
+    /// the upload's, changing nothing. Go takes a size of zero as "any size";
+    /// here that is `None`, and `Some(0)` is checked.
+    ///
+    /// An upload must be taken within the grace of the pool's [`Reclaimer`],
+    /// which removes one that is not; [`Store::erase`] of its digest removes it
+    /// with the store's reference.
+    fn take_upload<'a>(
+        &'a self,
+        digest: &'a Digest,
+        size: Option<u64>,
+        labels: Labels,
+    ) -> BoxFuture<'a, Result<Meta>>;
+
+    /// Removes every upload of this store's that was not taken.
+    /// [`Walker::walk`] does not list them, so emptying a store is this and then
+    /// an erase of each blob the walk yields. A URL issued before and not
+    /// expired still uploads.
+    fn drop_uploads(&self) -> BoxFuture<'_, Result<()>>;
+}
+
+/// Says whether the stores of a pool issue the uploads of [`UploadPresigner`]
+/// and [`NamespaceUploader`], before anybody needs one (Go's `PresignChecker`).
+pub trait PresignChecker: MaybeSend + MaybeSync {
+    /// `Ok` when uploads are issued. When they are not,
+    /// [`crate::Error::PresignUnavailable`] with the cause, for the operator to
+    /// read. Any other error is that it could not be found out. A pool that is
+    /// not known to issue uploads asks its service anew at each call; between
+    /// calls, a cause it found is what an upload is refused with, and the
+    /// service is asked again from time to time.
+    fn check_presign(&self) -> BoxFuture<'_, Result<()>>;
+}
+
+/// The answer of [`UploadPresigner::presign_add`] and
+/// [`NamespaceUploader::presign_upload`] (Go's `PresignedUpload`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresignedUpload {
     /// The pool already holds the blob: there is no URL and nothing to upload.
@@ -276,8 +371,10 @@ pub trait Reclaimer: MaybeSend + MaybeSync {
     ///
     /// `grace` is the longest an add may take, from first finding or writing a
     /// blob to writing its reference, and the longest a presigned upload may
-    /// wait for its [`PoolLinker::link_pool`]: a shorter one can take a blob
-    /// being committed, and zero is refused with [`crate::Error::NoGrace`].
+    /// wait for its [`PoolLinker::link_pool`] or
+    /// [`NamespaceUploader::take_upload`]: a shorter one can take a blob being
+    /// committed, and zero is refused with [`crate::Error::NoGrace`]. An upload
+    /// that was not taken is removed once older than `grace`, and not counted.
     /// Once a reclaim has run twice, at least `grace` apart, after the last
     /// reference to a blob was erased, no copy of its bytes remains in the
     /// backend. A failure may come after progress; [`ReclaimError`] counts it.
@@ -337,6 +434,13 @@ find_in_chain!(
     UploadPresigner
 );
 find_in_chain!(
+    /// The first [`NamespaceUploader`] in `store`'s decorators (Go's `AsNamespaceUploader`).
+    as_namespace_uploader,
+    Store,
+    namespace_uploader,
+    NamespaceUploader
+);
+find_in_chain!(
     /// The first [`Walker`] in `store`'s decorators (Go's `AsWalker`).
     as_walker,
     Store,
@@ -357,6 +461,13 @@ find_in_chain!(
     Stores,
     reclaimer,
     Reclaimer
+);
+find_in_chain!(
+    /// The first [`PresignChecker`] in `stores`' decorators (Go's `AsPresignChecker`).
+    as_presign_checker,
+    Stores,
+    presign_checker,
+    PresignChecker
 );
 
 /// A store and a pool that implement nothing: every operation is

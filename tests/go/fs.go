@@ -89,6 +89,8 @@ func kind(err error) string {
 		return "incompatible"
 	case errors.Is(err, flob.ErrPresignUnavailable):
 		return "presign_unavailable"
+	case errors.Is(err, flob.ErrBlobTooLarge):
+		return "blob_too_large"
 	default:
 		return "other: " + err.Error()
 	}

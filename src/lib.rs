@@ -11,9 +11,10 @@
 //!   namespace. Two stores of one pool share the bytes of a blob both hold
 //!   but see only their own references, labels and erasures.
 //! - Optional capabilities -- [`Linker`], [`PoolLinker`], [`Presigner`],
-//!   [`UploadPresigner`], [`Walker`], [`Namespacer`], [`Reclaimer`] -- are found
-//!   with [`as_linker`] and its siblings, which follow decorators the way Go's
-//!   `As…` functions follow `Unwrap`.
+//!   [`UploadPresigner`], [`NamespaceUploader`], [`Walker`], [`Namespacer`],
+//!   [`Reclaimer`], [`PresignChecker`] -- are found with [`as_linker`] and its
+//!   siblings, which follow decorators the way Go's `As…` functions follow
+//!   `Unwrap`.
 //!
 //! # Async, `Send`, and wasm
 //!
@@ -119,8 +120,9 @@ pub use s3::{
 ))]
 pub use sql::{SqlConfig, SqlConnection, SqlConnector, SqlStore, SqlStores};
 pub use store::{
-    AddMeta, Linker, Meta, Namespacer, PoolLinker, PresignedUpload, Presigner, Reclaimer, Store,
-    Stores, Unimplemented, UploadPresigner, Walker, as_linker, as_namespacer, as_pool_linker,
+    AddMeta, Linker, Meta, NamespaceUploader, Namespacer, PoolLinker, PresignChecker,
+    PresignedUpload, Presigner, Reclaimer, Store, Stores, Unimplemented, UploadPresigner, Walker,
+    as_linker, as_namespace_uploader, as_namespacer, as_pool_linker, as_presign_checker,
     as_presigner, as_reclaimer, as_upload_presigner, as_walker, innermost,
 };
 

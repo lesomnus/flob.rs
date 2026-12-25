@@ -81,6 +81,8 @@ fn capabilities() {
     assert!(flob::as_walker(&*s).is_some());
     assert!(flob::as_presigner(&*s).is_some());
     assert!(flob::as_upload_presigner(&*s).is_some());
+    assert!(flob::as_namespace_uploader(&*s).is_some());
+    assert!(flob::as_presign_checker(&stores).is_some());
     assert!(flob::as_namespacer(&stores).is_some());
     assert!(flob::as_reclaimer(&stores).is_some());
 }

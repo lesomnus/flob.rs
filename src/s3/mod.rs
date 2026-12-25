@@ -5,6 +5,8 @@
 //! <prefix>blob/<algo>/<hex>             the one shared copy of each blob
 //! <prefix>refs/<segment>/<algo>/<hex>   one namespace's reference (empty body;
 //!                                       labels and size in x-amz-meta-*)
+//! <prefix>up/<segment>/<algo>/<hex>     a client's upload for one namespace, until
+//!                                       it is taken
 //! <prefix>trash/<algo>/<hex>            a blob a reclaim has put aside
 //! <prefix>probe/checksum                the checksum probe's object, for a moment
 //! ```
@@ -25,17 +27,17 @@ mod xml;
 use core::future::poll_fn;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc;
 use reqwest::{Method, Response, StatusCode};
 
-use crate::io::read;
+use crate::io::{next, read};
 use crate::{
     AddMeta, Algorithm, BlobReader, BoxFuture, BoxStream, Digest, Error, Hasher, Info, Labels,
-    Linker, Meta, Namespacer, PoolLinker, PresignedUpload, Presigner, ReclaimError, Reclaimer,
-    Result, Source, Store, Stores, SystemTime, UploadPresigner, Walker, canonical_label_key,
-    innermost, loader, namespace_id, namespace_segment,
+    Linker, Meta, NamespaceUploader, Namespacer, PoolLinker, PresignChecker, PresignedUpload,
+    Presigner, ReclaimError, Reclaimer, Result, Source, Store, Stores, SystemTime, UploadPresigner,
+    Walker, canonical_label_key, innermost, loader, namespace_id, namespace_segment,
 };
 
 use client::{Body, Request, content_length, fail, fail_with, header, identity, status_error};
@@ -57,8 +59,8 @@ const PUT_LIMIT: u64 = 5 << 30;
 const CHUNK: usize = 256 * 1024;
 
 /// Whether [`Store::add`] streams a blob straight to the bucket instead of
-/// spooling it first, and whether [`UploadPresigner::presign_add`] issues URLs
-/// (Go's `S3DirectAdd`).
+/// spooling it first, and whether [`UploadPresigner::presign_add`] and
+/// [`NamespaceUploader::presign_upload`] issue URLs (Go's `S3DirectAdd`).
 ///
 /// Only an add given a sha256 digest and a size above zero can stream: the
 /// body is sent as `UNSIGNED-PAYLOAD` with the digest in
@@ -67,11 +69,13 @@ const CHUNK: usize = 256 * 1024;
 /// why the default asks the service first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum S3DirectAdd {
-    /// Checks once, on the first add that could stream (or the first
-    /// `presign_add`), that the service refuses a PUT whose
-    /// `x-amz-checksum-sha256` is wrong with 400 and stores one whose checksum
-    /// is right. Adds spool until the check has an answer; a check that fails
-    /// on the network or a 5xx is tried again later.
+    /// Checks, on the first add that could stream or the first presigned
+    /// upload, that the service refuses a PUT whose `x-amz-checksum-sha256` is
+    /// wrong with 400 and stores one whose checksum is right. Others wait for
+    /// the answer, 30 seconds at most. A service that passed is not asked
+    /// again. One that did not is, at most once a minute or when
+    /// [`PresignChecker::check_presign`] asks, and one that gave no answer is by
+    /// the next that needs it; until then adds spool.
     #[default]
     Probe,
     /// Streams, and presigns uploads, without checking the service.
@@ -137,12 +141,49 @@ pub struct S3Config {
     pub copy_part: u64,
 }
 
+/// How long a service that was found not to check `x-amz-checksum-sha256` is
+/// taken at its word before it is asked again, and how long one ask may take.
+const PROBE_AGAIN: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_BODY: &[u8] = b"flob checksum probe";
+
+/// What the service answered the checksum probe.
+enum Answer {
+    Checks,
+    /// It was not shown to check, and why.
+    Refused(String),
+    /// It gave no answer.
+    Nothing(Arc<Error>),
+}
+
 /// What the checksum probe has found (Go's `checksumProbe`).
 #[derive(Default)]
 struct Probe {
-    running: bool,
-    known: bool,
-    checks: bool,
+    /// The last answer. [`Answer::Checks`] stands; a refusal is asked again
+    /// after [`PROBE_AGAIN`], as a right that was missing may be given.
+    last: Option<Answer>,
+    asked: Option<SystemTime>,
+    /// How many times the service was asked.
+    asks: u64,
+    /// The service stored a body its checksum did not match. It stands
+    /// whatever a probe says: one that passed is what let that body be sent.
+    stored: bool,
+}
+
+impl Probe {
+    fn answer(&self) -> Result<()> {
+        if self.stored {
+            return Err(Error::PresignUnavailable(
+                "the service stored a blob that does not match its x-amz-checksum-sha256".into(),
+            ));
+        }
+        match &self.last {
+            Some(Answer::Checks) => Ok(()),
+            Some(Answer::Refused(why)) => Err(Error::PresignUnavailable(why.clone())),
+            Some(Answer::Nothing(e)) => Err(Error::other(e.clone())),
+            None => Err(fail("s3 probe checksum: not asked")),
+        }
+    }
 }
 
 /// One pool's connection to its bucket.
@@ -159,6 +200,8 @@ pub(crate) struct Inner {
     spool_dir: Option<PathBuf>,
     direct_add: S3DirectAdd,
     probe: Mutex<Probe>,
+    /// Held by the one caller that is asking the service (see `probe`).
+    asking: tokio::sync::Mutex<()>,
     runtime: Option<tokio::runtime::Handle>,
     copy_limit: u64,
     copy_part: u64,
@@ -167,10 +210,11 @@ pub(crate) struct Inner {
 /// A pool in one S3 bucket (Go's `S3Stores`): the bucket layout, the requests
 /// and the reclaim of Go flob's S3 backend.
 ///
-/// It implements [`Namespacer`] and [`Reclaimer`]; its stores implement
-/// [`Linker`], [`PoolLinker`], [`Presigner`], [`UploadPresigner`] and
-/// [`Walker`]. Making one sends nothing. A clone is the same pool. Requests run
-/// on tokio: see [`S3Config::runtime`].
+/// It implements [`Namespacer`], [`Reclaimer`] and [`PresignChecker`]; its
+/// stores implement [`Linker`], [`PoolLinker`], [`Presigner`],
+/// [`UploadPresigner`], [`NamespaceUploader`] and [`Walker`]. Making one sends
+/// nothing. A clone is the same pool. Requests run on tokio: see
+/// [`S3Config::runtime`].
 #[derive(Clone)]
 pub struct S3Stores {
     inner: Arc<Inner>,
@@ -298,6 +342,7 @@ impl S3Stores {
                 spool_dir: config.spool_dir,
                 direct_add: config.direct_add,
                 probe: Mutex::new(Probe::default()),
+                asking: tokio::sync::Mutex::new(()),
                 runtime: config.runtime,
                 copy_limit: if config.copy_limit == 0 {
                     5 << 30
@@ -354,6 +399,20 @@ impl Inner {
 
     fn ref_key(&self, d: &Digest, id: &str) -> String {
         format!("{}{}/{}", self.ref_prefix(id), d.algorithm(), d.encoded())
+    }
+
+    fn upload_prefix(&self, id: &str) -> String {
+        format!("{}up/{}/", self.prefix, namespace_segment(id))
+    }
+
+    /// Where a client's upload of `d` for the store `id` goes.
+    fn upload_key(&self, d: &Digest, id: &str) -> String {
+        format!(
+            "{}{}/{}",
+            self.upload_prefix(id),
+            d.algorithm(),
+            d.encoded()
+        )
     }
 
     fn probe_key(&self) -> String {
@@ -415,76 +474,172 @@ impl Inner {
         Ok(())
     }
 
-    /// Whether an add may stream rather than spool (Go's `streams`). While the
-    /// first probe runs, other callers spool rather than wait.
+    /// Whether an add may stream rather than spool (Go's `streams`).
     async fn streams(&self) -> bool {
+        self.checks_checksums(false).await.is_ok()
+    }
+
+    /// `Ok` where the service is known to check `x-amz-checksum-sha256`,
+    /// [`Error::PresignUnavailable`] with the cause where it is known not to
+    /// have been shown to, and any other error where it gave no answer (Go's
+    /// `checksChecksums`). A caller that arrives while the service is being
+    /// asked waits for that answer. `again` asks a service that refused before
+    /// without waiting for [`PROBE_AGAIN`].
+    async fn checks_checksums(&self, again: bool) -> Result<()> {
         match self.direct_add {
-            S3DirectAdd::Always => return true,
-            S3DirectAdd::Never => return false,
+            S3DirectAdd::Always => return Ok(()),
+            S3DirectAdd::Never => {
+                return Err(Error::PresignUnavailable(
+                    "S3Config::direct_add is S3DirectAdd::Never".into(),
+                ));
+            }
             S3DirectAdd::Probe => {}
         }
-        {
-            let mut p = self.probe.lock().expect("probe state");
-            if p.known || p.running {
-                return p.known && p.checks;
+        let asks = {
+            let p = self.probe.lock().expect("probe state");
+            if p.stored {
+                return p.answer();
             }
-            p.running = true;
-        }
-        let answer = self.probe_checksums().await;
-        let mut p = self.probe.lock().expect("probe state");
-        p.running = false;
-        let Ok(checks) = answer else {
-            return false;
+            match &p.last {
+                Some(Answer::Checks) => return Ok(()),
+                Some(Answer::Refused(_))
+                    if !again && p.asked.is_some_and(|t| self.signer.now() < t + PROBE_AGAIN) =>
+                {
+                    return p.answer();
+                }
+                _ => p.asks,
+            }
         };
-        if !p.known {
-            p.known = true;
-            p.checks = checks;
+        // Whoever holds this asks. One that is dropped half way leaves it to
+        // the next that waits, which then asks itself.
+        let _asking = self.asking.lock().await;
+        {
+            let p = self.probe.lock().expect("probe state");
+            if p.asks != asks {
+                return p.answer();
+            }
         }
-        p.known && p.checks
+        let answer = match self.probe_checksums().await {
+            Ok(()) => Answer::Checks,
+            Err(Error::PresignUnavailable(why)) => Answer::Refused(why),
+            Err(e) => Answer::Nothing(Arc::new(e)),
+        };
+        let mut p = self.probe.lock().expect("probe state");
+        p.asks += 1;
+        p.asked = Some(self.signer.now());
+        p.last = Some(answer);
+        p.answer()
     }
 
     /// Records that the service stored a body its checksum did not match.
     fn checksum_ignored(&self) {
-        let mut p = self.probe.lock().expect("probe state");
-        p.known = true;
-        p.checks = false;
+        self.probe.lock().expect("probe state").stored = true;
     }
 
     /// Asks the service whether it checks `x-amz-checksum-sha256` on an
     /// `UNSIGNED-PAYLOAD` PUT (Go's `probeChecksums`): a wrong checksum must be
-    /// refused with 400 and a right one stored. The error is for no answer: a
-    /// failed request or a 5xx. The probe object is deleted after, if the
-    /// service lets it.
-    async fn probe_checksums(&self) -> Result<bool> {
-        const BODY: &[u8] = b"flob checksum probe";
+    /// refused with 400 and a right one stored. Any other refusal is also a no,
+    /// [`Error::PresignUnavailable`] with what the service said. Another error
+    /// is for no answer: a failed request, a 5xx, or a 4xx that asks to try
+    /// later. The probe object is deleted after, if the service lets it.
+    async fn probe_checksums(&self) -> Result<()> {
         let key = self.probe_key();
-        let put = |checksum: [u8; 32]| {
-            Request::new(Method::PUT, key.clone())
-                .header("x-amz-checksum-sha256", base64(&checksum))
-                .body(Body::Bytes(BODY.to_vec()), UNSIGNED_PAYLOAD)
+        let started = Instant::now();
+        let refused = |s: StatusCode| {
+            s.is_client_error()
+                && s != StatusCode::REQUEST_TIMEOUT
+                && s != StatusCode::TOO_MANY_REQUESTS
         };
-        let res = self.send(put(sigv4::sha256(b""))).await?;
-        let s = res.status();
-        if s == StatusCode::BAD_REQUEST {
-        } else if s.is_success() {
-            // Stored regardless.
-            let _ = self.delete(&key, None).await;
-            return Ok(false);
-        } else if s.is_client_error() {
-            return Ok(false);
-        } else {
-            return Err(status_error("probe checksum", res).await);
+        match self.put_probe(sigv4::sha256(b""), started).await? {
+            (s, _) if s.is_success() => {
+                return Err(Error::PresignUnavailable(format!(
+                    "the service does not check x-amz-checksum-sha256: it stored {key} with a wrong one"
+                )));
+            }
+            (StatusCode::BAD_REQUEST, _) => {}
+            (s, said) if refused(s) => return Err(Error::PresignUnavailable(said.to_string())),
+            (_, said) => return Err(said),
         }
-        let res = self.send(put(sigv4::sha256(BODY))).await?;
-        let s = res.status();
-        if s.is_success() {
-            let _ = self.delete(&key, None).await;
-            Ok(true)
-        } else if s.is_client_error() {
-            Ok(false)
-        } else {
-            Err(status_error("probe checksum", res).await)
+        match self.put_probe(sigv4::sha256(PROBE_BODY), started).await? {
+            (s, _) if s.is_success() => Ok(()),
+            (s, said) if refused(s) => Err(Error::PresignUnavailable(said.to_string())),
+            (_, said) => Err(said),
         }
+    }
+
+    /// One PUT of the probe: its status, and what the service said, for when it
+    /// did not store it.
+    async fn put_probe(&self, checksum: [u8; 32], started: Instant) -> Result<(StatusCode, Error)> {
+        let key = self.probe_key();
+        let left = || Some(PROBE_TIMEOUT.saturating_sub(started.elapsed()));
+        let mut req = Request::new(Method::PUT, key.clone())
+            .header("x-amz-checksum-sha256", base64(&checksum))
+            .body(Body::Bytes(PROBE_BODY.to_vec()), UNSIGNED_PAYLOAD);
+        req.timeout = left();
+        let res = self
+            .send(req)
+            .await
+            .map_err(|e| fail_with("s3 probe checksum", e))?;
+        let status = res.status();
+        if status.is_success() {
+            let mut tidy = Request::new(Method::DELETE, key.clone());
+            tidy.timeout = left();
+            let _ = self.send(tidy).await;
+        }
+        let said = status_error(&format!("probe checksum: PUT {key}"), res).await;
+        Ok((status, said))
+    }
+
+    /// Why no upload of `d`, `size` bytes long, is issued, if none is (Go's
+    /// `presignable`).
+    async fn presignable(&self, d: &Digest, size: u64) -> Result<()> {
+        if d.algorithm() != Algorithm::Sha256 {
+            return Err(Error::PresignUnavailable(format!(
+                "{} is not sha256",
+                d.algorithm()
+            )));
+        }
+        if size > PUT_LIMIT {
+            return Err(Error::BlobTooLarge(PUT_LIMIT));
+        }
+        self.checks_checksums(false).await
+    }
+
+    /// A presigned PUT of the sha256 blob `d`, `size` bytes long, to `key`: it
+    /// is signed over its length, its content type and its checksum, which the
+    /// service checks the body against, and with `create_only` over
+    /// `If-None-Match: *`.
+    async fn presign_put(
+        &self,
+        key: &str,
+        d: &Digest,
+        size: u64,
+        create_only: bool,
+        ttl: Duration,
+    ) -> Result<PresignedUpload> {
+        let mut headers = vec![
+            ("Content-Length".to_owned(), size.to_string()),
+            // Signed so the client cannot choose how the bucket serves the
+            // bytes to everyone a presigned GET sends there.
+            (
+                "Content-Type".to_owned(),
+                "application/octet-stream".to_owned(),
+            ),
+        ];
+        if create_only {
+            headers.push(("If-None-Match".to_owned(), "*".to_owned()));
+        }
+        headers.push((
+            "X-Amz-Checksum-Sha256".to_owned(),
+            base64(&hex_bytes(d.encoded())),
+        ));
+        let url = self.presign("PUT", key, &headers, ttl).await?;
+        Ok(PresignedUpload {
+            pooled: false,
+            method: "PUT".to_owned(),
+            url,
+            headers,
+        })
     }
 
     /// A presigned URL for `method` on `key`, from the public endpoint,
@@ -932,12 +1087,7 @@ impl S3Store {
         ttl: Duration,
     ) -> Result<PresignedUpload> {
         let g = &self.inner;
-        if d.algorithm() != Algorithm::Sha256 || size > PUT_LIMIT {
-            return Err(Error::PresignUnavailable);
-        }
-        if !g.streams().await {
-            return Err(Error::PresignUnavailable);
-        }
+        g.presignable(d, size).await?;
         if g.exists(&self.ref_key(d)).await? {
             return Err(Error::AlreadyExists(d.clone()));
         }
@@ -949,27 +1099,120 @@ impl S3Store {
                 ..PresignedUpload::default()
             });
         }
-        let headers = vec![
-            ("Content-Length".to_owned(), size.to_string()),
-            // Signed so the client cannot choose how the bucket serves the
-            // bytes to everyone a presigned GET sends there.
-            (
-                "Content-Type".to_owned(),
-                "application/octet-stream".to_owned(),
-            ),
-            ("If-None-Match".to_owned(), "*".to_owned()),
-            (
-                "X-Amz-Checksum-Sha256".to_owned(),
-                base64(&hex_bytes(d.encoded())),
-            ),
-        ];
-        let url = g.presign("PUT", &g.blob_key(d), &headers, ttl).await?;
-        Ok(PresignedUpload {
-            pooled: false,
-            method: "PUT".to_owned(),
-            url,
-            headers,
+        // Create-only, so that the URL cannot replace how a blob other stores
+        // reference is stored.
+        g.presign_put(&g.blob_key(d), d, size, true, ttl).await
+    }
+
+    /// The presigned PUT of `presign_add`, but of `up/<store>/...`, a key of
+    /// this store's own, and without If-None-Match: a second PUT can only store
+    /// the same bytes again, so it is not refused. It reads only this store's
+    /// reference: whatever `blob/` holds, the client sends the bytes.
+    async fn presign_upload_inner(
+        &self,
+        d: &Digest,
+        size: u64,
+        ttl: Duration,
+    ) -> Result<PresignedUpload> {
+        let g = &self.inner;
+        g.presignable(d, size).await?;
+        if g.exists(&self.ref_key(d)).await? {
+            return Err(Error::AlreadyExists(d.clone()));
+        }
+        g.presign_put(&g.upload_key(d, &self.id), d, size, false, ttl)
+            .await
+    }
+
+    /// Go's `TakeUpload`: HEAD of the upload for its size, HEAD of `blob/` and,
+    /// when that is missing, a copy of the upload to it inside the bucket, a
+    /// conditional PUT of the reference, and a DELETE of the upload.
+    ///
+    /// That the upload holds the digest's bytes is the service's check: an
+    /// `up/` key is written only through a URL of `presign_upload`, signed over
+    /// the digest's SHA-256 and issued only where the service was shown to
+    /// refuse a body that does not match it. The HEAD asks for the stored
+    /// checksum too; one that is not the digest's (something else wrote the
+    /// key) is a mismatch, and a service that answers none is trusted on the
+    /// above.
+    ///
+    /// Nothing but `up/<store>/...` is read before an upload is found, so a
+    /// store that knows only a digest learns nothing of who has it. Every step
+    /// can be repeated: a take that copied and stopped leaves the upload, and
+    /// the next skips the copy; one that wrote the reference and stopped leaves
+    /// the upload, which the next answers `AlreadyExists` for and deletes.
+    async fn take_upload_inner(
+        &self,
+        d: &Digest,
+        want: Option<u64>,
+        labels: Labels,
+    ) -> Result<Meta> {
+        let g = &self.inner;
+        let up = g.upload_key(d, &self.id);
+        let req = Request::new(Method::HEAD, up.clone())
+            .header("x-amz-checksum-mode", "ENABLED")
+            // Its length as stored, whatever Content-Encoding the client gave
+            // it; the copy drops that.
+            .header("accept-encoding", "identity");
+        let res = g.send(req).await?;
+        match res.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Err(Error::NotExist),
+            _ => return Err(status_error("head upload", res).await),
+        }
+        let size =
+            content_length(&res).ok_or_else(|| fail(format!("s3: upload of {d} has no length")))?;
+        let sum = header(&res, "x-amz-checksum-sha256").unwrap_or("");
+        if !sum.is_empty() && sum != base64(&hex_bytes(d.encoded())) {
+            return Err(Error::DigestMismatch);
+        }
+        if want.is_some_and(|w| w != size) {
+            return Err(Error::DigestMismatch);
+        }
+
+        // A blob the pool has is not copied again: a copy would rewrite an
+        // object other stores are reading.
+        let blob = g.blob_key(d);
+        if !g.exists(&blob).await? {
+            reclaim::copy_upload(g, &blob, &up, size).await?;
+        }
+        let made = self.create_ref(d, &labels, size, "take upload ref").await;
+        if matches!(made, Ok(()) | Err(Error::AlreadyExists(_))) {
+            // What a failure leaves goes with the next take of it, or a reclaim.
+            let _ = g.delete(&up, None).await;
+        }
+        made?;
+        Ok(Meta {
+            digest: d.clone(),
+            size,
+            labels,
         })
+    }
+
+    async fn drop_uploads_inner(&self) -> Result<()> {
+        // Listed whole before anything is deleted, so that no page is read of
+        // a listing that is changing.
+        let g = &self.inner;
+        let mut keys = Vec::new();
+        let mut list = Lister::new(g.clone(), g.upload_prefix(&self.id), "");
+        while let Some(entry) = next(&mut list).await {
+            keys.push(entry?.key);
+        }
+        for key in keys {
+            g.delete(&key, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Only what is this store's: the shared blob is left for a reclaim, since
+    /// deleting it here could race an add that found it and has not yet written
+    /// its reference. The upload goes first: a take that is running and has not
+    /// found it yet then finds nothing, and the reference of one that has is
+    /// removed after, if it is written by then. Both are tried.
+    async fn erase_inner(&self, d: &Digest) -> Result<()> {
+        let g = &self.inner;
+        let dropped = g.delete(&g.upload_key(d, &self.id), None).await;
+        let erased = g.delete(&self.ref_key(d), None).await;
+        dropped.and(erased)
     }
 
     fn walk_stream(&self) -> BoxStream<'_, Result<Info>> {
@@ -1043,7 +1286,16 @@ fn lazy_info(store: S3Store, d: Digest, listed: Option<SystemTime>) -> Info {
 /// segments, a canonical namespace segment and a canonical digest (Go's
 /// `parseRefKey`).
 fn parse_ref_key(g: &Inner, key: &str) -> Option<(Digest, String)> {
-    let rest = key.strip_prefix(&format!("{}refs/", g.prefix))?;
+    parse_store_key(key.strip_prefix(&format!("{}refs/", g.prefix))?)
+}
+
+/// The digest and namespace of an `up/` key, by the same rule (Go's
+/// `parseUploadKey`).
+fn parse_upload_key(g: &Inner, key: &str) -> Option<(Digest, String)> {
+    parse_store_key(key.strip_prefix(&format!("{}up/", g.prefix))?)
+}
+
+fn parse_store_key(rest: &str) -> Option<(Digest, String)> {
     let parts: Vec<&str> = rest.splitn(4, '/').collect();
     let [segment, algo, hex] = parts[..] else {
         return None;
@@ -1080,6 +1332,10 @@ impl Stores for S3Stores {
     fn reclaimer(&self) -> Option<&dyn Reclaimer> {
         Some(self)
     }
+
+    fn presign_checker(&self) -> Option<&dyn PresignChecker> {
+        Some(self)
+    }
 }
 
 impl Store for S3Store {
@@ -1103,10 +1359,7 @@ impl Store for S3Store {
     }
 
     fn erase<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Result<()>> {
-        // Only this store's reference: the shared blob is left for a reclaim,
-        // since deleting it here could race an add that found it and has not
-        // yet written its reference.
-        Box::pin(self.inner.delete_ref(self.ref_key(digest)))
+        Box::pin(self.erase_inner(digest))
     }
 
     fn linker(&self) -> Option<&dyn Linker> {
@@ -1125,14 +1378,12 @@ impl Store for S3Store {
         Some(self)
     }
 
-    fn walker(&self) -> Option<&dyn Walker> {
+    fn namespace_uploader(&self) -> Option<&dyn NamespaceUploader> {
         Some(self)
     }
-}
 
-impl Inner {
-    async fn delete_ref(&self, key: String) -> Result<()> {
-        self.delete(&key, None).await
+    fn walker(&self) -> Option<&dyn Walker> {
+        Some(self)
     }
 }
 
@@ -1174,6 +1425,30 @@ impl UploadPresigner for S3Store {
     }
 }
 
+impl NamespaceUploader for S3Store {
+    fn presign_upload<'a>(
+        &'a self,
+        digest: &'a Digest,
+        size: u64,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<PresignedUpload>> {
+        Box::pin(self.presign_upload_inner(digest, size, ttl))
+    }
+
+    fn take_upload<'a>(
+        &'a self,
+        digest: &'a Digest,
+        size: Option<u64>,
+        labels: Labels,
+    ) -> BoxFuture<'a, Result<Meta>> {
+        Box::pin(self.take_upload_inner(digest, size, labels))
+    }
+
+    fn drop_uploads(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.drop_uploads_inner())
+    }
+}
+
 impl Walker for S3Store {
     fn walk(&self) -> BoxStream<'_, Result<Info>> {
         self.walk_stream()
@@ -1189,6 +1464,16 @@ impl Namespacer for S3Stores {
             let segment = entry.key.strip_prefix(&refs)?.strip_suffix('/')?;
             ref_namespace(segment)
         }))
+    }
+}
+
+impl PresignChecker for S3Stores {
+    /// What [`S3Config::direct_add`] says, and with [`S3DirectAdd::Probe`] what
+    /// the service answers the probe, asked anew unless it has passed. It says
+    /// nothing of the credentials' rights to `blob/` and `up/`: a URL signed by
+    /// credentials that may not write there is refused when it is used.
+    fn check_presign(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.inner.checks_checksums(true))
     }
 }
 

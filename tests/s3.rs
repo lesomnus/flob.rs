@@ -1,6 +1,6 @@
 //! The S3 backend's own behavior on the mock S3 (`tests/common/s3mock.rs`):
-//! Go's `s3_test.go`, `s3_presign_add_test.go`, `s3_credentials_test.go` and
-//! the S3 cases of `reclaim_test.go`, ported, and the requests each operation
+//! Go's `s3_test.go`, `s3_presign_add_test.go`, `s3_namespace_upload_test.go`,
+//! `s3_check_presign_test.go`, `s3_credentials_test.go` and the S3 cases of `reclaim_test.go`, ported, and the requests each operation
 //! sends, in order.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -21,8 +21,9 @@ use common::s3mock::{
 };
 use flob::{
     AddMeta, Algorithm, AsyncRead, Credentials, CredentialsError, CredentialsFn, Digest, Error,
-    Labels, Linker, Meta, Namespacer, PoolLinker, PresignedUpload, Presigner, Reclaimer, S3Config,
-    S3DirectAdd, S3Stores, Store, Stores, UploadPresigner, Walker,
+    Labels, Linker, Meta, NamespaceUploader, Namespacer, PoolLinker, PresignChecker,
+    PresignedUpload, Presigner, Reclaimer, S3Config, S3DirectAdd, S3Stores, Store, Stores,
+    UploadPresigner, Walker,
 };
 
 const DATA: &[u8] = b"Royale with Cheese";
@@ -68,6 +69,10 @@ fn ref_key(id: &str, d: &Digest) -> String {
         d.algorithm(),
         d.encoded()
     )
+}
+
+fn up_key(id: &str, d: &Digest) -> String {
+    ref_key(id, d).replacen("refs/", "up/", 1)
 }
 
 fn sha256(b: &[u8]) -> Vec<u8> {
@@ -1359,11 +1364,14 @@ fn presign_add_no_url_where_the_service_was_not_shown_to_check() {
     ] {
         for _ in 0..2 {
             let r = block_on(e.stores.s3_store("ns").presign_add(&d, n, MINUTE));
-            assert!(matches!(r, Err(Error::PresignUnavailable)), "{name}: {r:?}");
+            assert!(
+                matches!(r, Err(Error::PresignUnavailable(_))),
+                "{name}: {r:?}"
+            );
         }
     }
 
-    // A probe that got no answer: refused, and asked again next time.
+    // A probe that got no answer: its error, and asked again next time.
     let fail = Arc::new(AtomicBool::new(true));
     let f = fail.clone();
     let e = direct_env(S3DirectAdd::Probe, move |m| {
@@ -1372,7 +1380,10 @@ fn presign_add_no_url_where_the_service_was_not_shown_to_check() {
         })
     });
     let r = block_on(e.stores.s3_store("ns").presign_add(&d, n, MINUTE));
-    assert!(matches!(r, Err(Error::PresignUnavailable)), "{r:?}");
+    assert!(
+        matches!(&r, Err(e @ Error::Other(_)) if e.to_string().contains("503")),
+        "{r:?}"
+    );
     fail.store(false, Ordering::Relaxed);
     presign(&e, "ns");
 
@@ -1391,7 +1402,7 @@ fn presign_add_no_url_where_the_service_was_not_shown_to_check() {
     ));
     assert!(matches!(r, Err(Error::DigestMismatch)), "{r:?}");
     let r = block_on(e.stores.s3_store("ns").presign_add(&d, n, MINUTE));
-    assert!(matches!(r, Err(Error::PresignUnavailable)), "{r:?}");
+    assert!(matches!(r, Err(Error::PresignUnavailable(_))), "{r:?}");
 }
 
 #[test]
@@ -1411,9 +1422,12 @@ fn presign_add_only_one_put_of_sha256() {
         UPLOADED.len() as u64,
         MINUTE,
     ));
-    assert!(matches!(r, Err(Error::PresignUnavailable)), "{r:?}");
+    assert!(matches!(r, Err(Error::PresignUnavailable(_))), "{r:?}");
     let r = block_on(s.presign_add(&Digest::from_bytes(UPLOADED), (5 << 30) + 1, MINUTE));
-    assert!(matches!(r, Err(Error::PresignUnavailable)), "{r:?}");
+    assert!(
+        matches!(r, Err(Error::BlobTooLarge(n)) if n == 5 << 30),
+        "{r:?}"
+    );
     // Refused before a request.
     assert!(e.mock.calls().is_empty());
     block_on(s.presign_add(&Digest::from_bytes(UPLOADED), 5 << 30, MINUTE)).unwrap();
@@ -1516,6 +1530,705 @@ fn link_pool_checks_the_size_it_is_given() {
     block_on(b.link_pool(&m.digest, Some(DATA.len() as u64), Labels::new())).unwrap();
     let r = block_on(b.link_pool(&m.digest, None, Labels::new()));
     assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+}
+
+// --- Go's TestS3NamespaceUpload, TestS3NamespaceUploadRequests,
+// TestS3CheckPresign and TestS3PresignWaitsForTheProbe.
+
+/// A URL for `UPLOADED` in `ns`'s own upload place.
+fn presign_up(e: &DirectEnv, ns: &str) -> PresignedUpload {
+    let n = UPLOADED.len() as u64;
+    let s = e.stores.s3_store(ns);
+    let up = block_on(s.presign_upload(&Digest::from_bytes(UPLOADED), n, MINUTE))
+        .expect("presign upload");
+    assert!(
+        !up.pooled && up.method == "PUT" && !up.url.is_empty(),
+        "{up:?}"
+    );
+    up
+}
+
+/// Uploads `UPLOADED` for `ns`.
+fn upload(e: &DirectEnv, ns: &str) {
+    assert_eq!(send(&presign_up(e, ns), None, UPLOADED), 200);
+}
+
+fn take(e: &DirectEnv, ns: &str) -> flob::Result<Meta> {
+    let d = Digest::from_bytes(UPLOADED);
+    block_on(
+        e.stores
+            .s3_store(ns)
+            .take_upload(&d, None, labels(&[("Owner", ns)])),
+    )
+}
+
+/// How many objects are in `blob/`, `refs/` and `up/`.
+fn counts(e: &DirectEnv) -> [usize; 3] {
+    ["blob/", "refs/", "up/"].map(|p| e.mock.count_prefix(p))
+}
+
+/// The requests since the last call, as `HEAD refs`, `COPY blob`, `LIST up`.
+fn kinds(e: &DirectEnv) -> Vec<String> {
+    e.mock
+        .take_log()
+        .iter()
+        .map(|l| {
+            let (kind, key) = if l.req.header("x-amz-copy-source").is_some() {
+                ("COPY", l.req.key.as_str())
+            } else if l.req.q("list-type").is_some() {
+                ("LIST", l.req.q("prefix").unwrap())
+            } else {
+                (l.req.method.as_str(), l.req.key.as_str())
+            };
+            format!("{kind} {}", key.split('/').next().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn namespace_upload_is_signed_to_the_namespaces_key() {
+    let e = direct_env(S3DirectAdd::Probe, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    for ns in ["ns", "", "a/b", "한글"] {
+        let up = presign_up(&e, ns);
+        let url = reqwest::Url::parse(&up.url).unwrap();
+        let signed = url
+            .query_pairs()
+            .find(|(k, _)| k == "X-Amz-SignedHeaders")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            signed,
+            "content-length;content-type;host;x-amz-checksum-sha256"
+        );
+        let header = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        assert_eq!(
+            up.headers,
+            [
+                header("Content-Length", &UPLOADED.len().to_string()),
+                header("Content-Type", "application/octet-stream"),
+                header("X-Amz-Checksum-Sha256", &base64(&sha256(UPLOADED))),
+            ]
+        );
+        assert_eq!(
+            url.path(),
+            format!("/{BUCKET}/{}", uri_encode(&up_key(ns, &d), false))
+        );
+        assert_eq!(send(&up, None, UPLOADED), 200);
+        assert!(e.mock.has(&up_key(ns, &d)));
+        take(&e, ns).unwrap();
+        assert_eq!(read(&e.stores.s3_store(ns), &d).unwrap(), UPLOADED);
+    }
+    assert_eq!(counts(&e), [1, 4, 0]);
+}
+
+#[test]
+fn namespace_upload_taken_is_the_namespaces_blob() {
+    let e = direct_env(S3DirectAdd::Probe, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    let n = UPLOADED.len() as u64;
+    let s = e.stores.s3_store("ns");
+    upload(&e, "ns");
+    assert_eq!(counts(&e), [0, 0, 1]);
+    assert!(matches!(stat_meta(&s, &d), Err(Error::NotExist)));
+    assert!(block_on(collect(&mut s.walk())).is_empty());
+
+    // A size that is not the upload's adds nothing.
+    for wrong in [n - 1, n + 1, 0] {
+        let r = block_on(s.take_upload(&d, Some(wrong), Labels::new()));
+        assert!(matches!(r, Err(Error::DigestMismatch)), "{wrong}: {r:?}");
+    }
+    assert_eq!(counts(&e), [0, 0, 1]);
+
+    let m = block_on(s.take_upload(&d, Some(n), labels(&[("Owner", "ns")]))).unwrap();
+    assert_eq!((&m.digest, m.size), (&d, n));
+    assert_eq!(m.labels.get("Owner"), Some("ns"));
+    assert_eq!(stat_meta(&s, &d).unwrap(), m);
+    assert_eq!(read(&s, &d).unwrap(), UPLOADED);
+    assert_eq!(counts(&e), [1, 1, 0]);
+    let (url, _) = block_on(s.presign_open(&d, MINUTE)).unwrap();
+    let got = block_on(async {
+        let res = common::s3mock::http().get(&url).send().await.unwrap();
+        res.bytes().await.unwrap()
+    });
+    assert_eq!(&got[..], UPLOADED);
+}
+
+/// A namespace that knows only a digest is answered, after the same requests,
+/// what it is for one nobody has.
+#[test]
+fn namespace_upload_a_digest_alone_gets_nothing() {
+    const PENDING: &[u8] = b"uploaded by a, not yet taken";
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    upload(&e, "a");
+    take(&e, "a").unwrap();
+    let pending = Digest::from_bytes(PENDING);
+    let a = e.stores.s3_store("a");
+    let up = block_on(a.presign_upload(&pending, PENDING.len() as u64, MINUTE)).unwrap();
+    assert_eq!(send(&up, None, PENDING), 200);
+    let before = e.mock.keys();
+    kinds(&e);
+
+    let b = e.stores.s3_store("b");
+    for d in [
+        Digest::from_bytes(b"nobody has uploaded this"),
+        Digest::from_bytes(UPLOADED),
+        pending,
+    ] {
+        let up = block_on(b.presign_upload(&d, 9, MINUTE)).unwrap();
+        assert!(!up.pooled && up.url.contains(&up_key("b", &d)), "{up:?}");
+        let r = block_on(b.take_upload(&d, None, Labels::new()));
+        assert!(matches!(r, Err(Error::NotExist)), "{d}: {r:?}");
+        assert_eq!(kinds(&e), ["HEAD refs", "HEAD up"], "{d}");
+    }
+    assert_eq!(e.mock.keys(), before);
+    // link_pool, which b's host no longer calls, is as it was.
+    block_on(b.link_pool(&Digest::from_bytes(UPLOADED), None, Labels::new())).unwrap();
+}
+
+#[test]
+fn namespace_upload_two_namespaces_share_one_blob() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    // The same bytes sent twice are harmless.
+    let up = presign_up(&e, "a");
+    assert_eq!(send(&up, None, UPLOADED), 200);
+    assert_eq!(send(&up, None, UPLOADED), 200);
+    upload(&e, "b");
+    kinds(&e);
+    take(&e, "a").unwrap();
+    assert_eq!(
+        kinds(&e),
+        ["HEAD up", "HEAD blob", "COPY blob", "PUT refs", "DELETE up"]
+    );
+    take(&e, "b").unwrap();
+    assert_eq!(kinds(&e), ["HEAD up", "HEAD blob", "PUT refs", "DELETE up"]);
+    assert_eq!(counts(&e), [1, 2, 0]);
+    for ns in ["a", "b"] {
+        assert_eq!(read(&e.stores.s3_store(ns), &d).unwrap(), UPLOADED);
+    }
+}
+
+#[test]
+fn namespace_upload_taken_twice() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    let s = e.stores.s3_store("ns");
+    let up = presign_up(&e, "ns");
+    assert_eq!(send(&up, None, UPLOADED), 200);
+    take(&e, "ns").unwrap();
+    // The upload went with the first.
+    let r = take(&e, "ns");
+    assert!(matches!(r, Err(Error::NotExist)), "{r:?}");
+    let r = block_on(s.presign_upload(&d, UPLOADED.len() as u64, MINUTE));
+    assert!(
+        matches!(&r, Err(Error::AlreadyExists(got)) if *got == d),
+        "{r:?}"
+    );
+    // Sent again by the URL that has not expired, it is a duplicate.
+    assert_eq!(send(&up, None, UPLOADED), 200);
+    let r = block_on(s.take_upload(&d, None, labels(&[("Owner", "other")])));
+    assert!(
+        matches!(&r, Err(Error::AlreadyExists(got)) if *got == d),
+        "{r:?}"
+    );
+    assert_eq!(counts(&e), [1, 1, 0]);
+    assert_eq!(stat_meta(&s, &d).unwrap().labels.get("Owner"), Some("ns"));
+}
+
+#[test]
+fn namespace_upload_takes_at_once() {
+    for ignores in [false, true] {
+        let e = direct_env(S3DirectAdd::Always, |m| {
+            m.state
+                .copy_ignores_if_none_match
+                .store(ignores, Ordering::Relaxed)
+        });
+        upload(&e, "ns");
+        let results: Vec<_> = std::thread::scope(|sc| {
+            let takes: Vec<_> = (0..8).map(|_| sc.spawn(|| take(&e, "ns"))).collect();
+            takes.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for r in &results {
+            assert!(
+                matches!(r, Ok(_) | Err(Error::AlreadyExists(_) | Error::NotExist)),
+                "{r:?}"
+            );
+        }
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(counts(&e), [1, 1, 0]);
+        let d = Digest::from_bytes(UPLOADED);
+        assert_eq!(read(&e.stores.s3_store("ns"), &d).unwrap(), UPLOADED);
+    }
+}
+
+#[test]
+fn namespace_upload_a_take_that_stopped_is_repeated() {
+    let refuse = |e: &DirectEnv, method: &'static str, part: &'static str| {
+        e.mock.set_hook(move |req| {
+            (req.method == method && req.key.starts_with(part)).then(|| Resp::status(503))
+        })
+    };
+    // Copied, and the reference refused.
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    upload(&e, "ns");
+    refuse(&e, "PUT", "refs/");
+    assert!(matches!(take(&e, "ns"), Err(Error::Other(_))));
+    assert_eq!(counts(&e), [1, 0, 1]);
+    e.mock.clear_hook();
+    kinds(&e);
+    take(&e, "ns").unwrap();
+    assert_eq!(kinds(&e), ["HEAD up", "HEAD blob", "PUT refs", "DELETE up"]);
+
+    // Referenced, and the delete of the upload refused: taken all the same.
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    upload(&e, "ns");
+    refuse(&e, "DELETE", "up/");
+    take(&e, "ns").unwrap();
+    assert_eq!(counts(&e), [1, 1, 1]);
+    e.mock.clear_hook();
+    let r = take(&e, "ns");
+    assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+    assert_eq!(counts(&e), [1, 1, 0]);
+}
+
+#[test]
+fn namespace_upload_a_blob_in_trash_is_copied_from_the_upload() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    let old = e.stores.s3_store("old");
+    add_plain(&old, UPLOADED).unwrap();
+    block_on(old.erase(&d)).unwrap();
+    e.mock.age(&blob_key(&d), HOUR + MINUTE);
+    block_on(e.stores.reclaim(HOUR)).unwrap();
+    assert!(!e.mock.has(&blob_key(&d)) && e.mock.has(&trash_key(&d)));
+
+    upload(&e, "ns");
+    take(&e, "ns").unwrap();
+    assert!(e.mock.has(&blob_key(&d)));
+    e.mock.age(&trash_key(&d), HOUR + MINUTE);
+    assert_eq!(block_on(e.stores.reclaim(HOUR)).unwrap(), 0);
+    assert!(e.mock.has(&blob_key(&d)) && !e.mock.has(&trash_key(&d)));
+    assert_eq!(read(&e.stores.s3_store("ns"), &d).unwrap(), UPLOADED);
+}
+
+#[test]
+fn namespace_upload_not_taken_is_reclaimed_past_the_grace() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let key = up_key("ns", &Digest::from_bytes(UPLOADED));
+    upload(&e, "ns");
+    // Not a key flob writes: left alone.
+    let foreign = "up/ns/notes.txt";
+    e.mock.put(foreign, e.mock.get(&key).unwrap());
+    e.mock.age(foreign, 2 * HOUR);
+    e.mock.age(&key, HOUR - MINUTE);
+    assert_eq!(block_on(e.stores.reclaim(HOUR)).unwrap(), 0);
+    assert!(e.mock.has(&key));
+    e.mock.age(&key, 2 * MINUTE);
+    // Uploads are not counted.
+    assert_eq!(block_on(e.stores.reclaim(HOUR)).unwrap(), 0);
+    assert_eq!(e.mock.keys(), [foreign]);
+    assert!(matches!(take(&e, "ns"), Err(Error::NotExist)));
+}
+
+#[test]
+fn namespace_upload_is_erased_with_the_reference() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    let s = e.stores.s3_store("ns");
+    let up = presign_up(&e, "ns");
+    upload(&e, "other");
+    let send_again = || assert_eq!(send(&up, None, UPLOADED), 200);
+
+    // Never taken.
+    send_again();
+    block_on(s.erase(&d)).unwrap();
+    assert!(matches!(take(&e, "ns"), Err(Error::NotExist)));
+
+    // Taken, and sent again by the URL that has not expired.
+    send_again();
+    take(&e, "ns").unwrap();
+    send_again();
+    block_on(s.erase(&d)).unwrap();
+    assert!(matches!(stat_meta(&s, &d), Err(Error::NotExist)));
+    assert!(matches!(take(&e, "ns"), Err(Error::NotExist)));
+    assert!(e.mock.has(&up_key("other", &d)));
+
+    // One that cannot remove one of them says so and removes the other.
+    for part in ["up/ns/", "refs/ns/"] {
+        send_again();
+        take(&e, "ns").unwrap();
+        send_again();
+        e.mock.set_hook(move |req| {
+            (req.method == "DELETE" && req.key.starts_with(part))
+                .then(|| Resp::error(403, "AccessDenied"))
+        });
+        assert!(block_on(s.erase(&d)).is_err(), "{part}");
+        let left = e.mock.count_prefix("up/ns/") + e.mock.count_prefix("refs/ns/");
+        assert_eq!((left, e.mock.count_prefix(part)), (1, 1), "{part}");
+        e.mock.clear_hook();
+        block_on(s.erase(&d)).unwrap();
+    }
+}
+
+#[test]
+fn namespace_uploads_dropped() {
+    const MORE: &[u8] = b"another upload";
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    // "ns2" and "n" share a prefix of the name with "ns".
+    for ns in ["ns", "ns2", "n"] {
+        upload(&e, ns);
+    }
+    let s = e.stores.s3_store("ns");
+    let d = Digest::from_bytes(MORE);
+    let up = block_on(s.presign_upload(&d, MORE.len() as u64, MINUTE)).unwrap();
+    assert_eq!(send(&up, None, MORE), 200);
+    block_on(s.take_upload(&d, None, Labels::new())).unwrap();
+    kinds(&e);
+    block_on(s.drop_uploads()).unwrap();
+    assert_eq!(kinds(&e), ["LIST up", "DELETE up"]);
+    assert_eq!(e.mock.count_prefix("up/ns/"), 0);
+    assert_eq!(counts(&e), [1, 1, 2]);
+    stat_meta(&s, &d).unwrap();
+    // With none.
+    block_on(s.drop_uploads()).unwrap();
+    e.mock
+        .set_hook(|req| (req.method == "DELETE").then(|| Resp::error(403, "AccessDenied")));
+    assert!(block_on(e.stores.s3_store("n").drop_uploads()).is_err());
+}
+
+#[test]
+fn namespace_upload_the_service_refuses_what_was_not_signed() {
+    let e = direct_env(S3DirectAdd::Probe, |_| {});
+    let up = presign_up(&e, "ns");
+    let other = UPLOADED.to_ascii_uppercase();
+    let sum = base64(&sha256(&other));
+    let n = UPLOADED.len();
+    let (fewer, more) = ((n - 1).to_string(), (n + 1).to_string());
+    let checksum = "X-Amz-Checksum-Sha256";
+    let longer = [UPLOADED, b"!"].concat();
+    for (headers, body, want) in [
+        (up.headers.clone(), &other[..], 400),
+        (with(&up, checksum, Some(&sum)), &other, 403),
+        (with(&up, checksum, None), &other, 403),
+        (
+            with(&up, "Content-Length", Some(&fewer)),
+            &UPLOADED[..n - 1],
+            403,
+        ),
+        (with(&up, "Content-Length", Some(&more)), &longer, 403),
+        (with(&up, "Content-Type", Some("text/html")), UPLOADED, 403),
+        (with(&up, "X-Amz-Meta-Owner", Some("client")), UPLOADED, 403),
+    ] {
+        assert_eq!(send(&up, Some(headers.clone()), body), want, "{headers:?}");
+        assert_eq!(counts(&e), [0, 0, 0], "{headers:?}: stored");
+    }
+    e.mock.set_now(Some(SystemTime::now() + 2 * MINUTE));
+    assert_eq!(send(&up, None, UPLOADED), 403, "an expired URL");
+}
+
+#[test]
+fn namespace_upload_what_the_client_adds_does_not_reach_the_blob() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    let d = Digest::from_bytes(UPLOADED);
+    let up = presign_up(&e, "ns");
+    let headers = with(&up, "Content-Encoding", Some("gzip"));
+    assert_eq!(send(&up, Some(headers), UPLOADED), 200);
+    take(&e, "ns").unwrap();
+    let o = e.mock.get(&blob_key(&d)).unwrap();
+    assert_eq!(
+        (o.content_encoding.as_str(), o.content_type.as_str()),
+        ("", "application/octet-stream")
+    );
+    assert_eq!(read(&e.stores.s3_store("ns"), &d).unwrap(), UPLOADED);
+}
+
+/// Something other than a URL of `presign_upload` wrote the key.
+#[test]
+fn namespace_upload_a_stored_checksum_not_the_digests_is_refused() {
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    upload(&e, "ns");
+    let key = up_key("ns", &Digest::from_bytes(UPLOADED));
+    let data = UPLOADED.to_ascii_uppercase();
+    let checksum = base64(&sha256(&data));
+    let o = e.mock.get(&key).unwrap();
+    e.mock.put(
+        &key,
+        Object {
+            data,
+            checksum,
+            ..o
+        },
+    );
+    let r = take(&e, "ns");
+    assert!(matches!(r, Err(Error::DigestMismatch)), "{r:?}");
+    assert_eq!(counts(&e), [0, 0, 1]);
+}
+
+#[test]
+fn namespace_upload_is_issued_where_presign_add_is() {
+    let d = Digest::from_bytes(UPLOADED);
+    for (why, e) in [
+        (
+            "does not check",
+            direct_env(S3DirectAdd::Probe, |m| {
+                m.state.ignore_checksum.store(true, Ordering::Relaxed)
+            }),
+        ),
+        ("Never", direct_env(S3DirectAdd::Never, |_| {})),
+    ] {
+        let r = block_on(e.stores.s3_store("ns").presign_upload(&d, 9, MINUTE));
+        for r in [r.map(drop), block_on(e.stores.check_presign())] {
+            assert!(
+                matches!(&r, Err(Error::PresignUnavailable(w)) if w.contains(why)),
+                "{r:?}"
+            );
+        }
+    }
+    let e = direct_env(S3DirectAdd::Always, |_| {});
+    block_on(e.stores.check_presign()).unwrap();
+    let s = e.stores.s3_store("ns");
+    let r = block_on(s.presign_upload(&Algorithm::Sha512.digest(UPLOADED), 9, MINUTE));
+    assert!(
+        matches!(&r, Err(Error::PresignUnavailable(w)) if w == "sha512 is not sha256"),
+        "{r:?}"
+    );
+    let r = block_on(s.presign_upload(&d, (5 << 30) + 1, MINUTE));
+    assert!(
+        matches!(r, Err(Error::BlobTooLarge(n)) if n == 5 << 30),
+        "{r:?}"
+    );
+    // Refused before a request.
+    assert!(e.mock.calls().is_empty());
+    block_on(s.presign_upload(&d, 5 << 30, MINUTE)).unwrap();
+}
+
+/// A pool whose probe is answered `status` while that is not 0, on a clock
+/// `ahead` seconds fast; and how many of the probe's PUTs there were.
+struct Refusal {
+    stores: S3Stores,
+    status: Arc<AtomicUsize>,
+    ahead: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
+    mock: MockS3,
+}
+
+fn refusal(status: usize) -> Refusal {
+    let status = Arc::new(AtomicUsize::new(status));
+    let (ahead, asked) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let clock = ahead.clone();
+    let (mock, stores) = setup(|c| {
+        c.clock = Some(Arc::new(move || {
+            SystemTime::now() + Duration::from_secs(clock.load(Ordering::Relaxed) as u64)
+        }))
+    });
+    let (st, n) = (status.clone(), asked.clone());
+    mock.set_hook(move |req| {
+        if req.method != "PUT" || !req.key.starts_with("probe/") {
+            return None;
+        }
+        n.fetch_add(1, Ordering::Relaxed);
+        match st.load(Ordering::Relaxed) {
+            0 => None,
+            s => Some(Resp::status(s as u16)),
+        }
+    });
+    Refusal {
+        stores,
+        status,
+        ahead,
+        asked,
+        mock,
+    }
+}
+
+impl Refusal {
+    fn check(&self) -> flob::Result<()> {
+        block_on(self.stores.check_presign())
+    }
+
+    fn presign(&self) -> flob::Result<()> {
+        let d = Digest::from_bytes(b"checked");
+        block_on(self.stores.s3_store("ns").presign_upload(&d, 7, MINUTE)).map(drop)
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn check_presign_asks_a_service_that_checks_once() {
+    let p = refusal(0);
+    for _ in 0..2 {
+        p.check().unwrap();
+        p.presign().unwrap();
+    }
+    // The wrong checksum and the right one.
+    assert_eq!(p.asked(), 2);
+
+    // Caught storing a wrong body, it is refused, and not asked again.
+    p.mock.state.ignore_checksum.store(true, Ordering::Relaxed);
+    let r = block_on(p.stores.s3_store("ns").add(
+        AddMeta {
+            digest: Some(Digest::from_bytes(b"right")),
+            size: Some(5),
+            ..AddMeta::default()
+        },
+        &mut &b"wrong"[..],
+    ));
+    assert!(matches!(r, Err(Error::DigestMismatch)), "{r:?}");
+    for r in [p.check(), p.presign()] {
+        assert!(matches!(r, Err(Error::PresignUnavailable(_))), "{r:?}");
+    }
+    assert_eq!(p.asked(), 2);
+}
+
+#[test]
+fn check_presign_tells_a_refusal_with_its_cause_and_asks_again() {
+    let refused = |r: flob::Result<()>| {
+        assert!(
+            matches!(&r, Err(Error::PresignUnavailable(w)) if w.contains("403") && w.contains("probe/checksum")),
+            "{r:?}"
+        );
+    };
+    let p = refusal(403);
+    refused(p.check());
+    refused(p.presign());
+    assert_eq!(p.asked(), 1, "the refusal is kept");
+    refused(p.check());
+    assert_eq!(p.asked(), 2, "check_presign asks anew");
+    // The right is given. An upload finds out after a while.
+    p.status.store(0, Ordering::Relaxed);
+    refused(p.presign());
+    p.ahead.store(61, Ordering::Relaxed);
+    p.presign().unwrap();
+
+    // Or at once, on request.
+    let p = refusal(403);
+    refused(p.presign());
+    p.status.store(0, Ordering::Relaxed);
+    p.check().unwrap();
+    p.presign().unwrap();
+}
+
+#[test]
+fn check_presign_no_answer_is_not_a_refusal() {
+    for status in [503, 429, 408] {
+        let p = refusal(status);
+        for r in [p.check(), p.presign()] {
+            assert!(
+                matches!(&r, Err(e @ Error::Other(_)) if e.to_string().contains(&status.to_string())),
+                "{r:?}"
+            );
+        }
+        p.status.store(0, Ordering::Relaxed);
+        p.presign().unwrap();
+    }
+}
+
+/// Holds the probe's PUTs until told, and counts them.
+fn hold_probe(mock: &MockS3) -> (Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let (asked, let_go) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+    let (n, go) = (asked.clone(), let_go.clone());
+    mock.set_hook(move |req| {
+        if req.method == "PUT" && req.key.starts_with("probe/") {
+            n.fetch_add(1, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        None
+    });
+    (asked, let_go)
+}
+
+/// Callers that arrive while the service is asked wait for its answer, also
+/// when the one that asked goes away.
+#[test]
+fn presign_waits_for_the_probe() {
+    let (mock, stores) = setup(|_| {});
+    let (asked, let_go) = hold_probe(&mock);
+    let ask = || {
+        let s = stores.s3_store("ns");
+        runtime().spawn(async move {
+            let d = Digest::from_bytes(b"x");
+            s.presign_upload(&d, 1, MINUTE).await.map(drop)
+        })
+    };
+    let until = |n: usize| {
+        while asked.load(Ordering::SeqCst) < n {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let first = ask();
+    until(1);
+    let waiting: Vec<_> = (0..8).map(|_| ask()).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(waiting.iter().all(|w| !w.is_finished()));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // Another asks in its stead.
+    first.abort();
+    until(2);
+    let_go.store(true, Ordering::SeqCst);
+    for w in waiting {
+        block_on(w).unwrap().unwrap();
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn the_probe_is_given_up_on() {
+    let (mock, stores) = setup(|_| {});
+    let (_, let_go) = hold_probe(&mock);
+    // On a clock that jumps to the next timer when there is nothing to do.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (r, took) = rt.block_on(async {
+        let start = tokio::time::Instant::now();
+        (stores.check_presign().await, start.elapsed())
+    });
+    let_go.store(true, Ordering::SeqCst);
+    assert!(matches!(r, Err(Error::Other(_))), "{r:?}");
+    assert!(
+        (Duration::from_secs(25)..Duration::from_secs(35)).contains(&took),
+        "{took:?}"
+    );
+}
+
+/// Go's TestS3PutObjectCarriesAChecksum: a bucket with Object Lock refuses a
+/// PutObject without one.
+#[test]
+fn every_put_object_carries_a_checksum_of_its_body() {
+    let (mock, stores) = setup(|_| {});
+    let a = stores.s3_store("a");
+    let m = add(&a, AddMeta::default(), DATA).unwrap();
+    add_plain(&a, b"").unwrap();
+    let streamed = AddMeta {
+        digest: Some(Digest::from_bytes(STREAMED)),
+        size: Some(STREAMED.len() as u64),
+        ..AddMeta::default()
+    };
+    add(&a, streamed, STREAMED).unwrap();
+    block_on(a.label(&m.digest, labels(&[("K", "v")]))).unwrap();
+    block_on(stores.s3_store("b").link(&m.digest, &a)).unwrap();
+    let mut puts = 0;
+    for l in mock.take_log() {
+        if l.req.method == "PUT" && l.status == 200 {
+            puts += 1;
+            assert_eq!(
+                l.req.header("x-amz-checksum-sha256"),
+                Some(base64(&sha256(&l.req.body)).as_str()),
+                "{}",
+                l.req.key
+            );
+        }
+    }
+    assert_eq!(puts, 9);
 }
 
 // --- Go's TestS3CredentialsProvider and TestS3PresignWithinCredentialsLifetime.
@@ -1802,6 +2515,7 @@ fn reclaim_copies_a_large_blob_in_parts() {
             meta: [("x-amz-meta-flob-size".to_owned(), data.len().to_string())].into(),
             content_type: String::new(),
             content_encoding: String::new(),
+            checksum: String::new(),
         },
     );
     assert_eq!(read(&stores.s3_store("b"), &m.digest).unwrap(), data);
@@ -1980,11 +2694,17 @@ fn request_sequences() {
     assert_eq!(calls(), ["GET "]);
 
     block_on(c.erase(&d)).unwrap();
-    assert_eq!(calls(), [format!("DELETE {rc}")]);
+    assert_eq!(
+        calls(),
+        [
+            format!("DELETE {}", up_key("c", &d)),
+            format!("DELETE {rc}")
+        ]
+    );
 
-    // Every reference, then trash/, then blob/: nothing old to take.
+    // Every reference, then trash/, blob/ and up/: nothing old to take.
     block_on(stores.reclaim(HOUR)).unwrap();
-    assert_eq!(calls(), ["GET ", "GET ", "GET "]);
+    assert_eq!(calls(), ["GET ", "GET ", "GET ", "GET "]);
 }
 
 /// Nothing is decoded: no request asks for an encoding but `identity`, and

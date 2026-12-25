@@ -27,9 +27,11 @@ pub enum Error {
     /// A [`crate::Linker`] was given a source of another pool or kind (Go's
     /// `ErrIncompatibleStore`).
     IncompatibleStore,
-    /// [`crate::UploadPresigner::presign_add`] issues no upload for this blob;
-    /// add it through [`crate::Store::add`] instead (Go's `ErrPresignUnavailable`).
-    PresignUnavailable,
+    /// [`crate::UploadPresigner::presign_add`] or
+    /// [`crate::NamespaceUploader::presign_upload`] issues no upload, for the
+    /// cause given; the blob can still be added through [`crate::Store::add`]
+    /// (Go's `ErrPresignUnavailable`). See [`crate::PresignChecker`].
+    PresignUnavailable(String),
     /// The store cannot tell this, such as when a blob was added (Go's
     /// `errors.ErrUnsupported`).
     Unsupported,
@@ -44,8 +46,9 @@ pub enum Error {
     /// Only the constructors of `OpfsStores` answer it (feature `opfs`).
     InUse,
     /// The blob is larger than the store takes; the limit is given (Go's
-    /// `ErrBlobTooLarge`). Only the SQL backend answers it (features
-    /// `sql-sqlite`, `sql-postgres`).
+    /// `ErrBlobTooLarge`). The SQL backend answers it (features `sql-sqlite`,
+    /// `sql-postgres`), and the S3 backend for a presigned upload over what one
+    /// PUT takes (feature `s3`).
     BlobTooLarge(u64),
     /// The SQL tables are missing or of a layout this version does not know;
     /// the message names every missing table or both layouts (Go's
@@ -73,7 +76,7 @@ impl fmt::Display for Error {
             Error::InvalidDigest(e) => write!(f, "invalid digest: {e}"),
             Error::DigestMismatch => f.write_str("digest mismatch"),
             Error::IncompatibleStore => f.write_str("incompatible store"),
-            Error::PresignUnavailable => f.write_str("presigned upload unavailable"),
+            Error::PresignUnavailable(why) => write!(f, "presigned upload unavailable: {why}"),
             Error::Unsupported => f.write_str("unsupported operation"),
             Error::Unimplemented => f.write_str("unimplemented"),
             Error::NoGrace => f.write_str(

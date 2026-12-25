@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use common::s3mock::{block_on, fresh_prefix, http, service_config, skip};
+use common::s3mock::{base64, block_on, fresh_prefix, http, read_blob, service_config, skip};
 use flob::{
-    AddMeta, AsyncRead, Credentials, Digest, Error, Hasher, Presigner, S3Config, S3Stores, Store,
-    testkit,
+    AddMeta, AsyncRead, Credentials, Digest, Error, Hasher, Labels, NamespaceUploader,
+    PresignChecker, PresignedUpload, Presigner, Reclaimer, S3Config, S3Stores, Store, testkit,
 };
 
 macro_rules! contract {
@@ -415,4 +415,138 @@ fn a_large_blob_in_flat_memory() {
     ));
     assert!(matches!(r, Err(Error::DigestMismatch)), "{r:?}");
     eprintln!("{mib} MiB blob:\n  {}", report.join("\n  "));
+}
+
+/// Sends `body` to `up` with `headers`, as a client would, and answers the
+/// status (0 for a connection the service closed on it).
+fn put(up: &PresignedUpload, headers: &[(String, String)], body: &[u8]) -> u16 {
+    block_on(async {
+        let mut req = http().put(&up.url).body(body.to_vec());
+        for (n, v) in headers {
+            if !n.eq_ignore_ascii_case("content-length") {
+                req = req.header(n, v);
+            }
+        }
+        req.send().await.map_or(0, |r| r.status().as_u16())
+    })
+}
+
+/// Uploads for one namespace on the service: what it refuses, that another
+/// namespace gets nothing for a digest, and that an erase, a drop and a
+/// reclaim remove what was not taken.
+#[test]
+fn namespace_upload() {
+    const CONTENT: &[u8] = b"uploaded straight to the service, for one namespace";
+    let Some(config) = service_config(&fresh_prefix("namespace-upload")) else {
+        return skip("namespace_upload");
+    };
+    let stores = S3Stores::new(config).unwrap();
+    block_on(stores.check_presign()).expect("the service checks x-amz-checksum-sha256");
+    let (a, b) = (stores.s3_store("a"), stores.s3_store("b"));
+    let presign = |s: &flob::S3Store, content: &[u8]| {
+        let (d, n) = (Digest::from_bytes(content), content.len() as u64);
+        block_on(s.presign_upload(&d, n, Duration::from_secs(60))).unwrap()
+    };
+    let take = |s: &flob::S3Store, content: &[u8]| {
+        let d = Digest::from_bytes(content);
+        block_on(s.take_upload(&d, None, Labels::from([("Owner", [s.id()])])))
+    };
+    let absent = |s: &flob::S3Store, content: &[u8], what: &str| {
+        let r = take(s, content);
+        assert!(matches!(r, Err(Error::NotExist)), "{what}: {r:?}");
+    };
+    let d = Digest::from_bytes(CONTENT);
+
+    let up = presign(&a, CONTENT);
+    let with = |name: &str, value: Option<&str>| {
+        let mut h = up.headers.clone();
+        h.retain(|(n, _)| n != name);
+        h.extend(value.map(|v| (name.to_owned(), v.to_owned())));
+        h
+    };
+    let other = CONTENT.to_ascii_uppercase();
+    let sum = base64(&common::unhex(Digest::from_bytes(&other).encoded()));
+    let checksum = "X-Amz-Checksum-Sha256";
+    for (what, headers, body) in [
+        ("other bytes of the length", up.headers.clone(), &other[..]),
+        ("their own checksum", with(checksum, Some(&sum)), &other),
+        ("no checksum", with(checksum, None), &other),
+        ("fewer bytes", up.headers.clone(), &CONTENT[1..]),
+        (
+            "another content type",
+            with("Content-Type", Some("text/html")),
+            CONTENT,
+        ),
+    ] {
+        let status = put(&up, &headers, body);
+        eprintln!("{what}: {status}");
+        assert!(!(200..300).contains(&status), "{what}: stored ({status})");
+        absent(&a, CONTENT, what);
+    }
+
+    // The client adds an encoding it need not sign; the blob does not keep it.
+    // The same PUT again is not refused.
+    for _ in 0..2 {
+        let headers = with("Content-Encoding", Some("gzip"));
+        assert_eq!(put(&up, &headers, CONTENT), 200);
+    }
+    // b knows the digest; it gets what it gets for one nobody uploaded.
+    absent(&b, CONTENT, "b, of a's upload");
+    absent(&b, b"nobody uploaded this", "b, of nothing");
+    let wrong = Some(CONTENT.len() as u64 + 1);
+    let r = block_on(a.take_upload(&d, wrong, Labels::new()));
+    assert!(matches!(r, Err(Error::DigestMismatch)), "{r:?}");
+    let m = take(&a, CONTENT).unwrap();
+    assert_eq!(m.size, CONTENT.len() as u64);
+    let stat = block_on(async { a.stat(&d).await?.meta().await }).unwrap();
+    assert_eq!(stat, m);
+    assert_eq!(block_on(read_blob(&a, &d)).unwrap(), CONTENT);
+    absent(&a, CONTENT, "a second take");
+    absent(&b, CONTENT, "b, of a's blob");
+    let r = block_on(a.presign_upload(&d, 1, Duration::from_secs(60)));
+    assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+
+    // b uploads the same bytes itself.
+    let send = |s: &flob::S3Store, content: &[u8]| {
+        let up = presign(s, content);
+        assert_eq!(put(&up, &up.headers, content), 200);
+    };
+    send(&b, CONTENT);
+    take(&b, CONTENT).unwrap();
+    assert_eq!(block_on(read_blob(&b, &d)).unwrap(), CONTENT);
+
+    // Sent again by a URL that has not expired: a duplicate, and gone.
+    assert_eq!(put(&up, &up.headers, CONTENT), 200);
+    let r = take(&a, CONTENT);
+    assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+    absent(&a, CONTENT, "after a duplicate");
+
+    // Erased with the reference, and again with neither there.
+    assert_eq!(put(&up, &up.headers, CONTENT), 200);
+    block_on(a.erase(&d)).unwrap();
+    absent(&a, CONTENT, "after an erase");
+    let r = block_on(a.stat(&d)).err();
+    assert!(matches!(r, Some(Error::NotExist)), "{r:?}");
+    block_on(a.erase(&d)).unwrap();
+    assert_eq!(block_on(read_blob(&b, &d)).unwrap(), CONTENT);
+
+    // Dropped, a's only.
+    send(&a, b"dropped");
+    send(&b, b"dropped");
+    block_on(a.drop_uploads()).unwrap();
+    absent(&a, b"dropped", "after a drop");
+    take(&b, b"dropped").unwrap();
+
+    // Reclaimed past the grace, not within it.
+    send(&a, b"kept");
+    send(&a, b"never taken");
+    block_on(stores.reclaim(Duration::from_secs(600))).unwrap();
+    take(&a, b"kept").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    block_on(stores.reclaim(Duration::from_secs(1))).unwrap();
+    absent(&a, b"never taken", "after a reclaim");
+    assert_eq!(
+        block_on(read_blob(&a, &Digest::from_bytes(b"kept"))).unwrap(),
+        b"kept"
+    );
 }
